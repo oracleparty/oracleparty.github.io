@@ -1,0 +1,28 @@
+# Exports the live question bank, player flags and answer tallies for an audit.
+#
+# Read-only, with the publishable key (visitor-level access), the same as the
+# DB Probe. Dev sessions are firewalled from Supabase, so the files come back
+# as an artifact that expires after one day.
+name: Bank Export
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'scripts/export-bank.mjs'
+      - '.github/workflows/bank-export.yml'
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/export-bank.mjs bank-export
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bank-export
+          path: bank-export/
+          retention-days: 1
