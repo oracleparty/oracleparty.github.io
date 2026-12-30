@@ -3,7 +3,7 @@
 // Avatar picker, profile page logic, bottom sheet profile card
 // ============================================
 
-import { $, $$, escapeHtml, renderAvatar, calculateTitle, CATEGORY_TITLES, navigateWithFade, showToast } from './utils.js';
+import { $, $$, escapeHtml, renderAvatar, navigateWithFade, showToast } from './utils.js';
 import { MIN_QUESTIONS_FOR_ACCURACY, MIN_QUESTIONS_FOR_CATEGORY, MASTERY_TREE_BASE_INDENT, MASTERY_TREE_DEPTH_INDENT, MIN_HOST_RATINGS, BOT_ACCURACY } from './constants.js';
 import { botSkillFor } from './game/bot-logic.js';
 import { clapTotals, CLAP_RATE_FLOOR } from './game/clap-logic.js';
@@ -40,10 +40,11 @@ import { getCurrentUser, getDisplayName, setDisplayName, showSignUpModal, showSi
 import { getPresenceForUser, initGlobalPresence, destroyGlobalPresence } from './presence.js';
 import { applyTheme } from './theme.js';
 import { logger, reportWriteFailure } from './logger.js';
-import { TITLE_WORDS, RARITY_ORDER, buildDisplayTitle, categoryRollupRows, rowProficiency, mergedCategoryRows, tierProgress, describeRequirement } from './titles.js';
+import { TITLE_WORDS, RARITY_ORDER, buildDisplayTitle, categoryRollupRows, rowProficiency, mergedCategoryRows, subjectRanks, rankIndexBySubject, describeRequirement, currentTopicSizes, titleWordsHtml } from './titles.js';
+import { RANK_WORDS, RANK_TIERS, rankCapFor } from './title-tiers.js';
 import { CATEGORY_META, resolveCategoryLabel, findSubcategoryNode, resolveSubcategoryIcon, flattenSubcategories, labelForKey } from './categories.js';
 import { RADAR_VIEWBOX, radarPoints, polygonPoints, buildRadarAxes, radarExtremes } from './radar.js';
-import { hexLayout, hexPoints, hexFill, hexFillRect } from './honeycomb.js';
+import { hexLayout, hexPoints, hexFill, hexFillRect, hexGlow, topicStepIndex, HEX_RANK_TIERS, hexFillWavePath } from './honeycomb.js';
 import { loadTitleWords } from './title-content.js';
 
 // ============================================
@@ -263,7 +264,7 @@ export async function showProfileCard({ userId, displayName, avatarColor, avatar
     <div class="profile-card__header">
       <div class="profile-card__avatar">${avatarHtml}</div>
       <div class="profile-card__name">${nameTag}</div>
-      ${profileTitle ? `<div class="profile-card__title">${escapeHtml(profileTitle)}</div>` : ''}
+      ${profileTitle ? `<div class="profile-card__title" data-title="${escapeHtml(profileTitle)}">${titleWordsHtml(profileTitle)}</div>` : ''}
     </div>
   `;
   sheet.classList.add('active');
@@ -293,8 +294,7 @@ export async function showProfileCard({ userId, displayName, avatarColor, avatar
     // so that is what everything below branches on.
     if (profile) {
       nameTag = `${escapeHtml(profile.display_name)}<span class="profile-card__tag">#${escapeHtml(profile.discriminator)}</span>`;
-      const titleInfo = calculateTitle(stats);
-      profileTitle = titleInfo.title;
+      profileTitle = buildDisplayTitle(profile) || profileTitle;
     }
 
     // Compute aggregate stats
@@ -419,7 +419,6 @@ export async function showProfileCard({ userId, displayName, avatarColor, avatar
     } else if (!viewer) {
       actionsHtml = `
         <button class="btn btn-secondary btn-block profile-card__btn--guest" id="profile-card-add-friend" data-guest="true">Add Friend</button>
-        <p class="profile-card__guest-hint">Create an account to add friends</p>
       `;
     }
 
@@ -508,12 +507,7 @@ export async function showProfileCard({ userId, displayName, avatarColor, avatar
     const axesInput = Object.entries(CATEGORY_META)
       .map(([key, meta]) => ({ key, label: meta.label, emoji: meta.emoji || meta.icon }));
     const { axes, anyData } = buildRadarAxes(axesInput, byCategory);
-    const pct = Math.round(BOT_ACCURACY * 100);
-    const caption = measured
-      ? `Practice bot &middot; this is what it has actually scored, subject by subject.`
-      : (recorded === null
-          ? `Practice bot &middot; aims for about ${pct}% on everything.`
-          : `Practice bot &middot; aims for about ${pct}% on everything. It has not played a recorded round yet.`);
+    const caption = 'Practice bot';
     statsHtml = `
       ${anyData ? `<div class="profile-card__radar radar">${renderRadarSvg(axes)}</div>` : ''}
       <p class="profile-card__guest-hint">${caption}</p>`;
@@ -555,7 +549,7 @@ export async function showProfileCard({ userId, displayName, avatarColor, avatar
     <div class="profile-card__header">
       <div class="profile-card__avatar">${avatarHtml}</div>
       <div class="profile-card__name">${nameTag}</div>
-      ${profileTitle ? `<div class="profile-card__title">${escapeHtml(profileTitle)}</div>` : ''}
+      ${profileTitle ? `<div class="profile-card__title" data-title="${escapeHtml(profileTitle)}">${titleWordsHtml(profileTitle)}</div>` : ''}
     </div>
     ${statsHtml}
     ${roleHtml}
@@ -761,18 +755,10 @@ export async function initProfilePage() {
         </div>
       </div>
 
-      <!-- Single unlock CTA -->
+      <!-- Account buttons only: the perk list and its heading were removed
+           (owner, 2026-11-19: no AI-written sales lines). -->
       <div class="profile-section" style="padding-bottom: var(--space-2xl);">
-        <div class="guest-unlock-card">
-          <div class="guest-unlock-card__icon">\uD83D\uDD2E</div>
-          <h3 class="guest-unlock-card__title">Consult the Oracle</h3>
-          <ul class="guest-unlock-card__perks">
-            <li>\uD83C\uDFAF Track mastery across ${Object.keys(CATEGORY_META).length} categories</li>
-            <li>\uD83D\uDCDC Save your game history and stats</li>
-            <li>\uD83D\uDC65 Add friends and see who\u2019s online</li>
-            <li>\uD83C\uDFC6 Compete on leaderboards</li>
-            <li>\u2728 Customize your avatar and title</li>
-          </ul>
+        <div class="guest-account-buttons">
           <button class="btn btn-primary btn-block" id="profile-create-account">Create Account</button>
           <button class="btn btn-secondary btn-block" id="profile-sign-in" style="margin-top: var(--space-sm);">Sign In</button>
         </div>
@@ -917,14 +903,25 @@ export async function initProfilePage() {
     }
   };
 
-  // Fetch stats + games
-  const [stats, games, masteryData, clapRows] = await Promise.all([
+  // Fetch stats + games. Mastery is asked for at the same moment but read
+  // only by the Map and the mastery list, which draw in the background below —
+  // so a slow mastery count no longer holds the stats up either.
+  const masteryLoaded = fetchMasteryCounts(userId).catch(() => []);
+  const [stats, games, clapRows] = await Promise.all([
     fetchPlayerStats(userId).catch(() => []),
     fetchGameHistory(userId, 5).catch(() => []),
-    fetchMasteryCounts(userId).catch(() => []),
     fetchClapHistory([userId]).catch(() => [])
   ]);
 
+  // THE MAP AND THE MASTERY LIST DRAW IN THE BACKGROUND, and nothing below
+  // waits for them (reported 2026-11-01, with a photo: Favourite Category,
+  // Stats and the Map all blank while the page "takes a bit to load"). They
+  // need the size of the bank — a read of every open question, several pages —
+  // plus a count per subcategory after THAT, and every section below this
+  // line used to sit behind both, though none of them reads a bank total.
+  // Stats, title, bio and the rest draw from `stats`, which is already here.
+  const drawMapAndMastery = async () => {
+  const masteryData = await masteryLoaded;
   // Build mastery lookup: { "history": N, "history|ancient": N, ... }
   const _mastery = {};
   for (const m of masteryData) {
@@ -944,9 +941,12 @@ export async function initProfilePage() {
   for (const c of allCats) catTotals[c.name] = c.count;
   const totalQuestions = allCats.reduce((s, c) => s + c.count, 0);
 
-  _mapData = { mastery: _mastery, catTotals, totalQuestions };
+  _mapData = { mastery: _mastery, catTotals, totalQuestions, stats };
   _mapCat = null;
   renderMasteryMap();
+  // Topic sizes arrive with the title words; the colours and glows need them,
+  // so draw again once they are in. Nothing waits on this.
+  wordsLoaded.then(() => { if (_mapData) renderMasteryMap(); }).catch(() => {});
 
   // Render mastery section
   if (masteryEl) {
@@ -1059,15 +1059,17 @@ export async function initProfilePage() {
         };
       });
     } else {
-      masteryEl.innerHTML = '<p class="profile-empty">Play games to start mastering questions</p>';
+      masteryEl.innerHTML = '<p class="profile-empty">No games yet</p>';
     }
   }
+  };
+  drawMapAndMastery().catch(e => logger.warn('Profile', 'could not draw the Map / mastery', e));
 
   // Title — use custom title if builder is unlocked, otherwise auto-title.
   // The first reader of the owner's words on this page; see wordsLoaded above.
   await wordsLoaded;
   const customTitle = buildDisplayTitle(profile);
-  headerTitle.textContent = customTitle || calculateTitle(stats).title;
+  headerTitle.textContent = customTitle || 'Novice';
 
   // Title Builder
   const builderSection = $('#title-builder-section');
@@ -1081,34 +1083,25 @@ export async function initProfilePage() {
       $('#title-builder-locked').style.display = '';
       $('#title-builder-wheel').style.display = 'none';
 
-      // Say WHICH category is closest and by how much. "Reach Apprentice" is
-      // true and useless: it names a rank the player has no way to locate and
-      // no way to price. tierProgress already knows both.
+      // Say WHICH subject is closest and by how much. The builder opens at the
+      // first rank, Caveman: 10 right in any one subject.
       const peek = $('#title-builder-locked__peek');
       if (peek) {
         let best = null;
-        for (const row of mergedCategoryRows(stats)) {
-          const prog = tierProgress(row);
-          if (!prog || prog.tier) continue;
-          const cost = prog.met < prog.required
-            ? (prog.required - prog.met)
-            : (prog.needed ?? Infinity);
-          if (!best || cost < best.cost) best = { cost, category: row.category, prog };
+        for (const [cat, r] of Object.entries(subjectRanks(stats))) {
+          if (r.index >= 0 || !r.next) continue;
+          if (!best || r.next.needed < best.needed) best = { cat, needed: r.next.needed };
         }
-        if (best && Number.isFinite(best.cost)) {
-          const label = CATEGORY_META[best.category]?.label || best.category;
-          peek.textContent = best.prog.met < best.prog.required
-            ? `Closest: ${label}, ${best.cost} more questions · See what there is to earn ›`
-            : `Closest: ${label}, ${best.cost} more correct · See what there is to earn ›`;
+        if (best) {
+          const label = CATEGORY_META[best.cat]?.label || best.cat;
+          peek.textContent = `Closest: ${label}, ${best.needed} more right`;
         }
       }
     }
 
-    // The padlock opens the collection whether or not the builder is unlocked.
-    const lockedBtn = $('#title-builder-locked');
-    if (lockedBtn) lockedBtn.onclick = () => openTitleGallery(userId);
-    const galleryBtn = $('#btn-open-gallery');
-    if (galleryBtn) galleryBtn.onclick = () => openTitleGallery(userId);
+    // THE COLLECTION IS HIDDEN (owner, 2026-11-03: "confusing as fuck and
+    // wrong. Just get rid of it for now"). Nothing opens it until it is
+    // redesigned with them; the code stays so the redesign starts from it.
     const closeBtn = $('#btn-close-gallery');
     if (closeBtn) closeBtn.onclick = closeTitleGallery;
   }
@@ -1209,8 +1202,8 @@ export async function initProfilePage() {
         // use — and the sample is stated either way, which is what makes a
         // withheld number honest rather than merely absent.
         note.textContent = t.rate === null
-          ? `Clap rate needs ${CLAP_RATE_FLOOR} claps available. You have had ${t.available}.`
-          : `Out of ${t.available} claps available to you.`;
+          ? `Rate shows at ${CLAP_RATE_FLOOR} available · ${t.available} so far`
+          : `${t.available} available`;
       }
     }
   }
@@ -1274,6 +1267,7 @@ export async function initProfilePage() {
       return (pb?.accuracy ?? -1) - (pa?.accuracy ?? -1) || (pb?.met ?? 0) - (pa?.met ?? 0);
     });
     const subStats = stats.filter(s => s.subcategory);
+    const ranks = subjectRanks(stats);
 
     if (catStats.length > 0) {
       categoriesEl.innerHTML = catStats.map(s => {
@@ -1318,29 +1312,18 @@ export async function initProfilePage() {
         }
 
         // Where they stand and what would move them, UNDER the name rather
-        // than beside it. A rank is accuracy x log2(questions), which nobody
-        // can guess — the owner asked where their ranks were and how to
-        // improve them and the app answered neither. A second line is also the
-        // shape that survived the lobby row overflow: anything added alongside
-        // the name competes for width that is not there at 375px.
-        const prog = tierProgress(s);
+        // than beside it — anything added alongside the name competes for width
+        // that is not there at 375px. The rank is the subject's highest step
+        // (Caveman → Oracle, the same ladder the Title Builder uses), and the
+        // next step says how many more right it needs on the cheapest road.
+        const r = ranks[s.category];
         let rankLine = '';
-        if (prog) {
+        if (r) {
           const parts = [];
-          if (prog.tier) parts.push(prog.tier);
-          if (prog.met < prog.required) {
-            // Volume gate first. Below it there is no rank at any accuracy, so
-            // saying anything about accuracy here would be a promise the
-            // player cannot cash in.
-            parts.push(`${prog.required - prog.met} more questions for a rank`);
-          } else if (prog.next && prog.needed != null) {
-            parts.push(`${prog.needed} more correct \u2192 ${prog.next}`);
-          } else if (prog.next) {
-            parts.push(`working towards ${prog.next}`);
-          } else {
-            parts.push('highest rank');
-          }
-          rankLine = `<div class="profile-category-row__rank">${escapeHtml(parts.join(' \u00b7 '))}</div>`;
+          if (r.tier) parts.push(RANK_WORDS[r.tier]);
+          if (r.next) parts.push(`${r.next.needed} more right \u2192 ${RANK_WORDS[r.next.tier]}`);
+          else if (r.tier) parts.push('highest rank');
+          if (parts.length) rankLine = `<div class="profile-category-row__rank">${escapeHtml(parts.join(' \u00b7 '))}</div>`;
         }
 
         return `<div class="profile-category-group" data-category="${s.category}">
@@ -1369,7 +1352,7 @@ export async function initProfilePage() {
         });
       });
     } else {
-      categoriesEl.innerHTML = '<p class="profile-empty">Play some games to see category stats</p>';
+      categoriesEl.innerHTML = '<p class="profile-empty">No games yet</p>';
     }
   }
 
@@ -1839,7 +1822,7 @@ async function loadFriendsTab(userId) {
       }
     };
   } else {
-    friendsListEl.innerHTML = '<p class="profile-empty">No friends yet. Search to add some!</p>';
+    friendsListEl.innerHTML = '<p class="profile-empty">No friends</p>';
   }
 
   // Search
@@ -1897,7 +1880,6 @@ async function _runFriendSearch(query, userId, resultsEl) {
   const html = (await Promise.all(results.map(async (p) => {
     const avatar = renderAvatar({ displayName: p.display_name, avatarColor: p.avatar_color, avatarEmoji: p.avatar_emoji });
     const tag = p.discriminator ? `<span class="search-result-row__tag">#${escapeHtml(p.discriminator)}</span>` : '';
-    const titleInfo = calculateTitle([]); // We don't have stats here, show default
     const already = await isFriend(userId, p.user_id);
     const pending = sentSet.has(p.user_id);
 
@@ -2068,14 +2050,38 @@ function masteredInBranch(mastery, cat, node) {
   return total;
 }
 
+/** The size of one topic, from the live sizes or a count taken on drill-down. */
+function topicSize(cat, key) {
+  const live = currentTopicSizes()?.[cat]?.sizes?.[key];
+  if (Number.isFinite(live) && live > 0) return live;
+  return _subTotalCache[`${cat}|${key}`] || 0;
+}
+
+/** A subject glows like its best topic — the same rule ranks use. */
+function bestTopicShare(cat) {
+  const { mastery } = _mapData;
+  let best = 0;
+  for (const node of CATEGORY_META[cat]?.subcategories || []) {
+    if (/(^|-)misc$/.test(node.key)) continue;   // misc carries no steps
+    const size = topicSize(cat, node.key);
+    if (size > 0) best = Math.max(best, masteredInBranch(mastery, cat, node) / size);
+  }
+  return best;
+}
+
 function categoryCells() {
-  const { mastery, catTotals } = _mapData;
+  const { mastery, catTotals, stats } = _mapData;
+  const ranks = rankIndexBySubject(stats || []);
   return Object.entries(CATEGORY_META).map(([key, meta]) => ({
     key,
     label: meta.label,
     emoji: meta.emoji || meta.icon,
     mastered: mastery[key] || 0,
     total: catTotals[key] || 0,
+    // Colour is the subject's rank; somebody who has mastered anything at all
+    // is at least started, whatever the rank rule says yet.
+    rank: (mastery[key] || 0) > 0 ? Math.max(0, ranks[key] ?? 0) : -1,
+    glow: hexGlow(bestTopicShare(key)),
     // Wild Card has no subcategories, so it has nothing to open into. A cell
     // that looks tappable and does nothing is worse than one that does not.
     drillable: (meta.subcategories || []).length > 0,
@@ -2090,9 +2096,12 @@ function subcategoryCells(cat) {
     label: node.label,
     emoji: resolveSubcategoryIcon(cat, node.key),
     mastered: masteredInBranch(mastery, cat, node),
-    total: _subTotalCache[`${cat}|${node.key}`] ?? 0,
+    total: topicSize(cat, node.key),
     drillable: false,
-  }));
+  })).map(it => {
+    const share = it.total ? it.mastered / it.total : 0;
+    return { ...it, rank: it.mastered > 0 ? Math.max(0, topicStepIndex(share)) : -1, glow: hexGlow(share) };
+  });
 }
 
 /**
@@ -2122,7 +2131,7 @@ function hexmapSvg(items, cols, ariaLabel) {
     // stays crisp at every level and an almost-full cell does not lose its
     // border to its own fill.
     const fillRect = r.height > 0
-      ? `<rect class="hexcell__fill" clip-path="url(#hexclip-${i})" x="${r.x}" y="${r.y}" width="${r.width}" height="${r.height}"/>`
+      ? `<path class="hexcell__fill" clip-path="url(#hexclip-${i})" d="${hexFillWavePath(r)}"/>`
       : '';
 
     // Only a non-zero count is printed. A grid of zeroes is noise, and the
@@ -2131,9 +2140,23 @@ function hexmapSvg(items, cols, ariaLabel) {
       ? `<text class="hexcell__count" x="${c.cx}" y="${c.cy + size * 0.42}" text-anchor="middle" dominant-baseline="central">${it.mastered}</text>`
       : '';
 
-    return `<g class="hexcell${fill > 0 ? '' : ' hexcell--empty'}${it.drillable ? ' hexcell--open' : ''}" data-key="${escapeHtml(it.key)}">
+    // The glow sits BEHIND the cell. Quantised to five strengths so there are
+    // only five blur filters, which a phone draws cheaply.
+    const tier = HEX_RANK_TIERS[it.rank] || '';
+    const glowLevel = it.glow > 0 ? Math.max(1, Math.round(it.glow * 5)) : 0;
+    // INWARD, clipped to the cell: the comb's hexes touch, so a halo drawn
+    // outside a cell is covered by its neighbours, and a subject in the middle
+    // of the Map could never glow at all. Inside its own edge nothing can be
+    // covered and nothing spills onto a neighbour.
+    const glow = glowLevel
+      ? `<g clip-path="url(#hexclip-${i})"><polygon class="hexcell__glow" points="${pts}" filter="url(#hexglow-${glowLevel})" style="stroke-width:${(4 + glowLevel * 2.5)};opacity:${Math.min(1, 0.45 + it.glow * 0.5).toFixed(2)}"/></g>`
+      : '';
+
+    // The count sits low in the cell; once the fill covers it, it turns white.
+    return `<g class="hexcell${fill > 0 ? '' : ' hexcell--empty'}${fill >= 0.36 ? ' hexcell--deep' : ''}${it.drillable ? ' hexcell--open' : ''}" data-key="${escapeHtml(it.key)}"${tier ? ` data-rank="${tier}"` : ''}>
       <polygon class="hexcell__bg" points="${pts}"/>
       ${fillRect}
+      ${glow}
       <polygon class="hexcell__edge" points="${pts}"/>
       <text class="hexcell__emoji" x="${c.cx}" y="${c.cy - size * 0.16}" text-anchor="middle" dominant-baseline="central">${escapeHtml(it.emoji || '')}</text>
       ${count}
@@ -2141,8 +2164,10 @@ function hexmapSvg(items, cols, ariaLabel) {
     </g>`;
   }).join('');
 
-  return `<svg viewBox="0 0 ${width.toFixed(2)} ${height.toFixed(2)}" role="img" aria-label="${escapeHtml(ariaLabel)}">
-    <defs>${clips}</defs>${groups}
+  return `<svg viewBox="0 0 ${width.toFixed(2)} ${height.toFixed(2)}" role="img" style="overflow:visible" aria-label="${escapeHtml(ariaLabel)}">
+    <defs>${clips}${[1, 2, 3, 4, 5].map(n =>
+      `<filter id="hexglow-${n}" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="${2 + n * 1.2}"/></filter>`
+    ).join('')}</defs>${groups}
   </svg>`;
 }
 
@@ -2186,7 +2211,7 @@ function renderMasteryMap() {
       const done = Object.entries(mastery)
         .filter(([k]) => !k.includes('|'))
         .reduce((s, [, v]) => s + v, 0);
-      captionEl.textContent = `${done} of ${totalQuestions} mastered · tap a cell to look inside`;
+      captionEl.textContent = `${done} of ${totalQuestions} mastered`;
     }
   }
 
@@ -2265,14 +2290,18 @@ const SLOT_NAMES = {
 // SLOT 3 IS TWO PILES, NOT ONE. Four of its words are the profile's rank ladder
 // showing through and four are unrelated feats; mixed together they read as one
 // jumbled set, which is the other half of why this column felt vague.
-// "How far you have come" meant nothing to the owner, and it was not their
-// fault: it describes a feeling rather than a measure. These four words ARE the
-// Apprentice → Oracle ladder from the profile, awarded on your BEST subject —
-// so the heading now says exactly that, and the rows underneath already print
-// "Reach Scholar in any subject". The other pile is one-off feats.
+// The first pile is the rank ladder (owner, 2026-10-30): Caveman to Oracle,
+// one word per step, earned in any subject — and in the builder each may only
+// sit beside a reel-2 word whose subject you have reached that step in. The
+// other pile is one-off feats.
+const RANK_IDS = ['caveman', 'hermit', 'hippie', 'pilgrim', 'guru', 'oracle'];
+// Topic nouns (owner, 2026-11-02) are their own group: earned at a topic's
+// Rare step, worn with any word. Recognised by `followsWord`, not by id, so a
+// new noun needs no edit here.
 const STANDING_GROUPS = [
-  { name: 'Rank in your best subject', ids: ['apprentice', 'scholar', 'master', 'oracle'] },
-  { name: 'One-off feats', ids: null },
+  { name: 'Rank', match: w => RANK_IDS.includes(w.id) },
+  { name: 'Topic nouns', match: w => !!w.followsWord },
+  { name: 'One-off feats', match: w => !RANK_IDS.includes(w.id) && !w.followsWord },
 ];
 
 /**
@@ -2435,9 +2464,7 @@ async function renderTitleGallery(userId) {
         })()
       : slot === 3
       ? STANDING_GROUPS.map(g => {
-          const mine = g.ids
-            ? words.filter(w => g.ids.includes(w.id))
-            : words.filter(w => !STANDING_GROUPS[0].ids.includes(w.id));
+          const mine = words.filter(g.match);
           if (!mine.length) return '';
           return `<p class="title-gallery__group">${escapeHtml(g.name)}</p>
             <div class="title-rows">${mine.map(w => galleryRow(w, w.level)).join('')}</div>`;
@@ -2497,11 +2524,52 @@ async function renderTitleWheel(userId, profile, stats) {
     2: profile.title_slot2 || null,
     3: profile.title_slot3 || null
   };
+  // A saved word this build no longer has (the retired Apprentice, a deleted
+  // written word) is dropped, never shown — the preview printed it as a raw id.
+  for (const k of [1, 2, 3]) if (selectedWords[k] && !TITLE_WORDS[selectedWords[k]]) selectedWords[k] = null;
 
-  // Render each slot column
-  for (const slotNum of [1, 2, 3]) {
+  // WHICH WHEELS ARE WORN (owner, 2026-11-03: "a toggleable button above or
+  // below each"). A switched-off wheel keeps its pick on screen but saves as
+  // empty, so the title is one, two or three words. A slot saved empty starts
+  // switched off; with nothing saved at all every wheel starts on. At least one
+  // stays on — a title of no words is not a title (owner agreed).
+  const anySaved = [1, 2, 3].some(k => selectedWords[k]);
+  const shown = { 1: !anySaved || !!selectedWords[1], 2: !anySaved || !!selectedWords[2], 3: !anySaved || !!selectedWords[3] };
+  // Remember the pick under a switched-off wheel so switching it back on
+  // restores it, and fill an empty one with whatever the wheel lands on.
+  const worn = () => ({ 1: shown[1] ? selectedWords[1] : null, 2: shown[2] ? selectedWords[2] : null, 3: shown[3] ? selectedWords[3] : null });
+
+  // THE PAIRING RULE (owner, 2026-10-30): a rank may only sit beside a reel-2
+  // word whose SUBJECT you have reached that step in, so "Organelle Oracle"
+  // means you really did conquer Science. A rank you hold elsewhere stays in the
+  // column, dimmed, and says what would let you pair it.
+  const rankIdx = rankIndexBySubject(stats);
+  const subjectOf = (id) => TITLE_WORDS[id]?.unlock?.condition?.category || null;
+  // With reel 2 switched off there is no subject beside the rank, so it is
+  // capped by the highest rank held anywhere (rankCapFor's no-subject answer).
+  const capNow = () => rankCapFor(rankIdx, shown[2] ? subjectOf(selectedWords[2]) : null);
+  const rankStep = (w) => (w?.unlock?.type === 'rank' && !(w.unlock.condition?.subjects > 1))
+    ? RANK_TIERS.indexOf(w.unlock.condition.tier) : -1;
+  // ORACLE GOES ANYWHERE (owner, 2026-11-01): it is so hard to reach — every
+  // question in a whole subject — that once held it pairs with any word.
+  const pairedOut = (w) => w?.unlock?.condition?.tier !== 'mythic' && rankStep(w) > capNow();
+
+  // A rank already chosen that the new reel-2 word does not allow steps DOWN
+  // to the highest one it does, rather than vanishing from the title.
+  const enforceCap = () => {
+    const cur = TITLE_WORDS[selectedWords[3]];
+    if (!cur || !pairedOut(cur)) return;
+    const allowed = Object.entries(TITLE_WORDS)
+      .filter(([id, w]) => w.slot === 3 && rankStep(w) >= 0 && rankStep(w) < rankStep(cur)
+                           && !pairedOut(w) && unlockMap[id] > 0)
+      .sort((a, b) => rankStep(b[1]) - rankStep(a[1]));
+    selectedWords[3] = allowed.length ? allowed[0][0] : null;
+  };
+  enforceCap();
+
+  const drawColumn = (slotNum) => {
     const column = $(`#wheel-slot${slotNum}`);
-    if (!column) continue;
+    if (!column) return;
 
     // Get words for this slot
     const words = Object.entries(TITLE_WORDS)
@@ -2523,6 +2591,13 @@ async function renderTitleWheel(userId, profile, stats) {
       if (w.level === 0) {
         // Locked
         return `<div class="title-wheel-item title-wheel-item--locked" data-hint="${escapeHtml(w.hint || '')}">\u2753</div>`;
+      }
+      if (slotNum === 3 && pairedOut(w)) {
+        const subj = subjectOf(selectedWords[2]);
+        const label = CATEGORY_META[subj]?.label || subj || 'a subject';
+        const partner = TITLE_WORDS[selectedWords[2]]?.word || '';
+        const hint = `Reach ${w.word} in ${label} to wear it with ${partner}`;
+        return `<div class="title-wheel-item title-wheel-item--locked title-wheel-item--capped" data-rarity="${w.rarity || 'common'}" data-hint="${escapeHtml(hint)}">${escapeHtml(w.word)}</div>`;
       }
       const isSelected = selectedWords[slotNum] === w.id;
       const levelClass = w.level >= 3 ? 'title-wheel-item--level3' : w.level >= 2 ? 'title-wheel-item--level2' : '';
@@ -2559,10 +2634,13 @@ async function renderTitleWheel(userId, profile, stats) {
       column.querySelectorAll('.title-wheel-item').forEach(el => el.classList.remove('title-wheel-item--selected'));
       item.classList.add('title-wheel-item--selected');
 
+      // A new reel-2 word can change which ranks may sit beside it.
+      if (slot === 2) { enforceCap(); drawColumn(3); }
+
       // Update preview
-      updateTitlePreview(selectedWords);
+      updateTitlePreview(worn());
       // Update uniqueness
-      updateTitleUniqueness(selectedWords);
+      updateTitleUniqueness(worn());
     };
 
     // Scroll to selected item
@@ -2570,11 +2648,38 @@ async function renderTitleWheel(userId, profile, stats) {
     if (selectedEl) {
       setTimeout(() => selectedEl.scrollIntoView({ block: 'center', behavior: 'smooth' }), 100);
     }
-  }
+  };
+  for (const slotNum of [1, 2, 3]) drawColumn(slotNum);
+
+  const paintToggles = () => {
+    const onCount = [1, 2, 3].filter(k => shown[k]).length;
+    for (const k of [1, 2, 3]) {
+      const btn = document.querySelector(`.title-toggle[data-toggle-slot="${k}"]`);
+      const col = $(`#wheel-slot${k}`);
+      if (col) col.classList.toggle('title-wheel-column--off', !shown[k]);
+      if (!btn) continue;
+      btn.setAttribute('aria-pressed', String(shown[k]));
+      btn.textContent = shown[k] ? 'Shown' : 'Hidden';
+      // The last wheel still on cannot be switched off.
+      btn.disabled = shown[k] && onCount === 1;
+    }
+  };
+  document.querySelectorAll('.title-toggle').forEach(btn => {
+    btn.onclick = () => {
+      const k = Number(btn.dataset.toggleSlot);
+      if (shown[k] && [1, 2, 3].filter(j => shown[j]).length === 1) return;
+      shown[k] = !shown[k];
+      if (k === 2) { enforceCap(); drawColumn(3); }
+      paintToggles();
+      updateTitlePreview(worn());
+      updateTitleUniqueness(worn());
+    };
+  });
+  paintToggles();
 
   // Initial preview
-  updateTitlePreview(selectedWords);
-  updateTitleUniqueness(selectedWords);
+  updateTitlePreview(worn());
+  updateTitleUniqueness(worn());
 
   // Save button
   const saveBtn = $('#btn-save-title');
@@ -2582,19 +2687,20 @@ async function renderTitleWheel(userId, profile, stats) {
     saveBtn.onclick = async () => {
       saveBtn.disabled = true;
       saveBtn.textContent = 'Saving...';
+      const w = worn();
       const { error: titleErr } = await updateProfile(userId, {
-        title_slot1: selectedWords[1],
-        title_slot2: selectedWords[2],
-        title_slot3: selectedWords[3]
+        title_slot1: w[1],
+        title_slot2: w[2],
+        title_slot3: w[3]
       });
       if (reportWriteFailure('Save title', titleErr, "Couldn't save your title")) {
         saveBtn.textContent = 'Not saved';
         setTimeout(() => { saveBtn.textContent = 'Save Title'; saveBtn.disabled = false; }, 2000);
         return;
       }
-      profile.title_slot1 = selectedWords[1];
-      profile.title_slot2 = selectedWords[2];
-      profile.title_slot3 = selectedWords[3];
+      profile.title_slot1 = w[1];
+      profile.title_slot2 = w[2];
+      profile.title_slot3 = w[3];
       // Update header title display
       const headerTitle = $('#profile-title');
       if (headerTitle) headerTitle.textContent = buildDisplayTitle(profile);
@@ -2626,7 +2732,7 @@ async function updateTitleUniqueness(selectedWords) {
   const { count } = await query;
 
   if (count === 0) {
-    el.textContent = 'You would be the only one with this title!';
+    el.textContent = 'Only you';
   } else if (count === 1) {
     el.textContent = '1 other player uses this title';
   } else {

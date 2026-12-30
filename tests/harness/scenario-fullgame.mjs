@@ -381,12 +381,28 @@ try {
                    count: (btn?.querySelector('.clap-btn__count')?.textContent || '').trim() };
         }, target).catch(() => null);
         // AND IT MUST STAY. Sampled through the late reply's arrival.
-        for (let t = 0; t < 25 && !clapProbe.flicker; t++) {
+        //
+        // AND ON EVERY OTHER PHONE (owner, 2026-11-02: claps "vanish randomly"
+        // on the reveal). Their own poll read, sent before the clap's Realtime
+        // event arrived and answered after it, used to replace the cache and
+        // take the clap back off — only the TAPPER's reads were guarded. A
+        // phone that has shown the clap must go on showing it.
+        const shownOn = new Map();
+        for (let t = 0; t < 25 && !clapProbe.flicker && !clapProbe.vanished; t++) {
           await r.page.waitForTimeout(200);
           const mine = await r.page.evaluate((id) => !!document
             .querySelector(`.clap-btn[data-clap-answer="${id}"]`)?.classList.contains('clap-btn--mine'), target)
             .catch(() => true);
           if (!mine) clapProbe.flicker = `gone ${(t + 1) * 200}ms after the tap`;
+          for (const w of everyone.filter(x => x !== r)) {
+            const count = await w.page.evaluate((id) => {
+              const btn = document.querySelector(`#reveal-answers .clap-btn[data-clap-answer="${id}"]`);
+              return btn ? (btn.querySelector('.clap-btn__count')?.textContent || '').trim() : null;
+            }, target).catch(() => null);
+            if (count === null) continue;            // no button here (own row, or screen moved)
+            if (count) shownOn.set(w.name, true);
+            else if (shownOn.get(w.name)) clapProbe.vanished = `on ${w.name}'s phone, ${(t + 1) * 200}ms after the tap`;
+          }
         }
         table.store.normalReadReplies('answer_claps');
 
@@ -658,6 +674,17 @@ try {
     if (room && room.game_phase === 'final_wager' && !waitedOutWagerClock
         && answered.has('Alice:final') && answered.has('Bob:final')) {
       waitedOutWagerClock = true;
+      // THE HOST CANNOT REVEAL WHILE SOMEBODY HAS NOT BET (owner, 2026-11-03:
+      // "host clicked advance to final question before I had even placed a
+      // wager"). Alice and Bob have locked, Carol has not, the clock runs.
+      await host.page.waitForTimeout(1200);
+      const gate = await host.page.evaluate(() => {
+        const b = document.querySelector('#btn-fw-reveal');
+        return b && { shown: !b.classList.contains('hidden'), disabled: b.disabled, text: b.textContent.trim() };
+      }).catch(() => null);
+      note(`host's Reveal Question while Carol has not bet: ${JSON.stringify(gate)}`);
+      if (!gate?.shown) problems.push('the host locked a final wager and was never shown Reveal Question');
+      else if (!gate.disabled) problems.push('the host could reveal the final question while Carol had not bet and the wager clock was still running');
       // DROP THE UPDATE THAT CARRIES THE NEW FINAL QUESTION.
       //
       // The host swaps the final question for one matching the difficulty vote
@@ -768,11 +795,15 @@ try {
         return {
           shown: getComputedStyle(host).display !== 'none',
           entries: host.querySelectorAll('.fav-answer').length,
+          question: (host.querySelector('.fav-answer__q')?.textContent || '').trim(),
         };
       }).catch(() => null);
       note(`${r.name}'s Favourite Answers card: ${JSON.stringify(card)}`);
       if (!card || !card.shown || card.entries === 0) {
         problems.push(`${r.name} reached results with ${standingClaps} clap(s) in the room and no Favourite Answers card`);
+      } else if (!card.question) {
+        // The owner's photo: a card with the answer and no question above it.
+        problems.push(`${r.name}'s Favourite Answers card shows no question for the clapped answer`);
       }
     }
   } else {
@@ -909,6 +940,9 @@ try {
       // the fault this project has recorded more than any other.
       if (!clapProbe.onClapper?.mine) {
         problems.push('the clap did not show on the phone that tapped it');
+      }
+      if (clapProbe.vanished) {
+        problems.push(`another phone showed the clap and then lost it (${clapProbe.vanished}) — a claps read older than the Realtime event was believed`);
       }
       if (clapProbe.flicker) {
         problems.push(`the clap disappeared from the clapper's own screen (${clapProbe.flicker}) — a read sent before the tap answered after it and was believed`);

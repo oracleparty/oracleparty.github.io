@@ -228,8 +228,15 @@ BEGIN
   SELECT 'a blank final answer keeps the wager the player locked', wager::text, '20'
   FROM answers WHERE room_id = rid AND player_id = alice AND question_number = 3;
   INSERT INTO result (check_name, got, want)
-  SELECT 'and still costs them nothing', score_earned::text, '0'
+  SELECT 'and LOSES it — a bet is a bet (079, owner 2026-11-02)', score_earned::text, '-20'
   FROM answers WHERE room_id = rid AND player_id = alice AND question_number = 3;
+  -- Somebody who never locked a bet has no placeholder, gets a blank at 0,
+  -- and loses nothing: absence alone is still free.
+  INSERT INTO result (check_name, got, want)
+  SELECT 'a final blank with no locked bet still costs nothing',
+         score_earned::text || '/' || wager::text, '0/0'
+  FROM answers WHERE room_id = rid AND player_id <> alice AND question_number = 3
+  ORDER BY player_id LIMIT 1;
 
   -- ...and an answer that lands just after the fill is judged on 20, not 0.
   UPDATE rooms SET current_question = 3, question_started_at = now() WHERE id = rid;
@@ -237,6 +244,24 @@ BEGIN
   INSERT INTO result (check_name, got, want) VALUES
     ('an answer arriving after the fill still wagers what was locked', res.wager::text, '20'),
     ('and is paid on it', res.score_earned::text, '20');
+
+  -- ---- the final question runs 15 seconds longer (080, owner 2026-11-02) ---
+  -- 40s into a 30s clock: past a regular round's 33s allowance, inside the
+  -- final round's 48s. Both directions, or a clock that ignored the phase
+  -- (or extended EVERY round) would pass.
+  UPDATE rooms SET game_phase = 'final_question', current_question = 3,
+                   question_timer = 30, question_started_at = now() - interval '40 seconds' WHERE id = rid;
+  SELECT * INTO res FROM op_submit_answer(rid, alice, 3, 'Marie Antoinette', 20);
+  INSERT INTO result (check_name, got, want) VALUES
+    ('the final question takes an answer 40s into a 30s clock', coalesce(res.rejected, 'accepted'), 'accepted');
+  INSERT INTO result (check_name, got, want) VALUES
+    ('and the backstop waits for the longer clock',
+     (SELECT op_advance_deadline(r) > now() FROM rooms r WHERE r.id = rid)::text, 'true');
+  UPDATE rooms SET game_phase = 'question' WHERE id = rid;
+  SELECT * INTO res FROM op_submit_answer(rid, alice, 3, 'Marie Antoinette', 20);
+  INSERT INTO result (check_name, got, want) VALUES
+    ('a regular round gets no extra time', coalesce(res.rejected, 'accepted'), 'time is up');
+  UPDATE rooms SET question_started_at = now() WHERE id = rid;
 
   -- ---- __WAGER_LOCKED__ is not an answer ------------------------------------
   -- Locking a final wager writes a placeholder row. If the blank fill treated
@@ -2619,6 +2644,183 @@ BEGIN
     ('073: the room is on the final question', ph, 'final_question'),
     ('073: at the final round number', qn::text, '3'),
     ('073: with the last round''s clock cleared', coalesce(stamp::text, 'null'), 'null');
+END $$;
+
+
+-- 078: topic sizes count what the game can ASK, per category a question carries.
+DO $$
+DECLARE body bigint; elem bigint;
+BEGIN
+  INSERT INTO questions (question, correct_answer, categories, subcategory, format) VALUES
+    ('t78 a', 'x', ARRAY['science'], 'human-body', 'open'),
+    ('t78 b', 'x', ARRAY['science','nature'], 'human-body', 'open'),
+    ('t78 c', 'x', ARRAY['science'], 'human-body', 'multiple-choice'),
+    ('t78 d', 'x', ARRAY['science'], 'elements', 'open');
+  SELECT n INTO body FROM get_topic_sizes() WHERE category = 'science' AND subcategory = 'human-body';
+  SELECT n INTO elem FROM get_topic_sizes() WHERE category = 'nature' AND subcategory = 'human-body';
+  INSERT INTO result (check_name, got, want) VALUES
+    ('078: a topic counts only questions the game can ask', body::text, '2'),
+    ('078: a question in two categories counts in both', elem::text, '1');
+  DELETE FROM questions WHERE question LIKE 't78 %';
+END $$;
+
+
+-- 081: what somebody typed is kept as a draft, and the fill uses it.
+DO $$
+DECLARE
+  rid uuid := gen_random_uuid();
+  alice uuid := gen_random_uuid();
+  bob uuid := gen_random_uuid();
+  carol uuid := gen_random_uuid();
+  q uuid[] := ARRAY[]::uuid[];
+  qid uuid;
+  verdict text;
+  row answers;
+  n int;
+BEGIN
+  FOR i IN 1..4 LOOP
+    qid := gen_random_uuid();
+    INSERT INTO questions (id, question, correct_answer, acceptable_answers, format)
+    VALUES (qid, 't81 Q' || i, CASE i WHEN 1 THEN 'Napoleon' WHEN 2 THEN 'Tokyo'
+                                     WHEN 3 THEN '1969' ELSE 'Paris' END,
+            ARRAY[]::text[], 'open');
+    q := q || qid;
+  END LOOP;
+  INSERT INTO rooms (id, code, question_ids, current_question, questions_per_game,
+                     question_timer, question_started_at, game_phase)
+  VALUES (rid, lpad((random() * 999999)::int::text, 6, '0'), q, 0, 3, 30, now(), 'question');
+  INSERT INTO players (id, room_id, display_name, is_host, joined_at)
+  VALUES (alice, rid, 'Alice', true,  now() - interval '3 min'),
+         (bob,   rid, 'Bob',   false, now() - interval '2 min'),
+         (carol, rid, 'Carol', false, now() - interval '1 min');
+
+  -- Bob typed the right answer and picked 3; it never got submitted.
+  verdict := op_save_draft(rid, bob, 0, 'napolean', 3);
+  INSERT INTO result (check_name, got, want) VALUES ('081: a draft is saved', verdict, 'saved');
+  -- Alice submitted for real AND has an older draft; the real answer must stand.
+  PERFORM op_save_draft(rid, alice, 0, 'Wellington', 2);
+  PERFORM op_submit_answer(rid, alice, 0, 'Napoleon', 1);
+
+  n := op_fill_blank_answers(rid, 0);
+  SELECT * INTO row FROM answers WHERE room_id = rid AND player_id = bob AND question_number = 0;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: an unsubmitted draft becomes the answer', row.submitted_answer, 'napolean'),
+    ('081: and is judged like a submitted one', row.is_correct::text, 'true'),
+    ('081: with the bet the screen had picked', row.wager::text, '3'),
+    ('081: and earns it', row.score_earned::text, '3');
+  SELECT * INTO row FROM answers WHERE room_id = rid AND player_id = alice AND question_number = 0;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: a real answer still beats a draft', row.submitted_answer, 'Napoleon');
+  SELECT * INTO row FROM answers WHERE room_id = rid AND player_id = carol AND question_number = 0;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: no draft is still a blank', row.submitted_answer || '/' || row.score_earned::text, '/0');
+
+  -- A draft whose bet is already spent takes the lowest one left (046's rule).
+  UPDATE rooms SET current_question = 1, question_started_at = now() WHERE id = rid;
+  PERFORM op_save_draft(rid, bob, 1, 'Osaka', 3);
+  n := op_fill_blank_answers(rid, 1);
+  SELECT * INTO row FROM answers WHERE room_id = rid AND player_id = bob AND question_number = 1;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: a spent bet is not spent twice', row.wager::text, '1'),
+    ('081: a wrong draft scores nothing on a regular round', row.score_earned::text, '0');
+
+  -- A draft from the LAST round cannot answer this one.
+  UPDATE rooms SET current_question = 2, question_started_at = now() WHERE id = rid;
+  verdict := op_save_draft(rid, bob, 1, 'late', 2);
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: a draft for a round that is not on is refused', verdict, 'not the current question');
+  -- Nor once the clock has run out.
+  UPDATE rooms SET question_started_at = now() - interval '5 min' WHERE id = rid;
+  verdict := op_save_draft(rid, bob, 2, '1969', 2);
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: a draft after the deadline is refused', verdict, 'time is up');
+
+  -- The final round uses the LOCKED bet, and a wrong draft loses it.
+  UPDATE rooms SET current_question = 3, question_started_at = now(), game_phase = 'final_question'
+   WHERE id = rid;
+  INSERT INTO answers (room_id, player_id, question_number, submitted_answer, wager)
+  VALUES (rid, bob, 3, '__WAGER_LOCKED__', 20), (rid, carol, 3, '__WAGER_LOCKED__', 10);
+  PERFORM op_save_draft(rid, bob, 3, 'Lyon', 0);
+  PERFORM op_save_draft(rid, carol, 3, 'paris', 0);
+  n := op_fill_blank_answers(rid, 3);
+  SELECT * INTO row FROM answers WHERE room_id = rid AND player_id = bob AND question_number = 3;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: a final draft keeps the locked bet', row.wager::text, '20'),
+    ('081: and a wrong one loses it', row.score_earned::text, '-20');
+  SELECT * INTO row FROM answers WHERE room_id = rid AND player_id = carol AND question_number = 3;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: a right final draft wins the locked bet', row.score_earned::text, '10');
+
+  -- Nobody reads drafts directly.
+  INSERT INTO result (check_name, got, want) VALUES
+    ('081: drafts are not readable by players',
+     has_table_privilege('anon', 'answer_drafts', 'SELECT')::text, 'false');
+
+  DELETE FROM questions WHERE question LIKE 't81 %';
+END $$;
+
+
+-- ---------------------------------------------------------------------------
+-- 082 — Draft and Random: a seat holds one move, a room holds the spin's pick.
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+  rid uuid := gen_random_uuid();
+  pid uuid := gen_random_uuid();
+  verdict text;
+BEGIN
+  INSERT INTO rooms (id, code, status, created_at) VALUES (rid, 'DRFT', 'lobby', now());
+  INSERT INTO players (id, room_id, display_name) VALUES (pid, rid, 't82 mover');
+
+  UPDATE players SET draft_move = 'want:science' WHERE id = pid;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('082: a want is stored on the seat', (SELECT draft_move FROM players WHERE id = pid), 'want:science');
+
+  UPDATE players SET draft_move = 'ban:arts-literature' WHERE id = pid;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('082: a ban replaces it (one move each)', (SELECT draft_move FROM players WHERE id = pid), 'ban:arts-literature');
+
+  BEGIN
+    UPDATE players SET draft_move = 'steal:science' WHERE id = pid;
+    verdict := 'stored';
+  EXCEPTION WHEN check_violation THEN verdict := 'refused';
+  END;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('082: a move that is neither want nor ban is refused', verdict, 'refused');
+
+  BEGIN
+    UPDATE players SET draft_move = 'want:<script>' WHERE id = pid;
+    verdict := 'stored';
+  EXCEPTION WHEN check_violation THEN verdict := 'refused';
+  END;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('082: a move cannot carry markup', verdict, 'refused');
+
+  UPDATE players SET draft_move = NULL WHERE id = pid;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('082: a move can be cleared', COALESCE((SELECT draft_move FROM players WHERE id = pid), 'none'), 'none'),
+    ('082: a client may write its move',
+     has_column_privilege('anon', 'players', 'draft_move', 'UPDATE')::text, 'true'),
+    ('082: and still may not write the host flag',
+     has_column_privilege('anon', 'players', 'is_host', 'UPDATE')::text, 'false');
+
+  -- The spin's result lives on the room.
+  UPDATE rooms SET draft_pick = 'world-geography' WHERE id = rid;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('082: the spin''s pick is stored on the room', (SELECT draft_pick FROM rooms WHERE id = rid), 'world-geography');
+  BEGIN
+    UPDATE rooms SET draft_pick = 'Not A Subject!' WHERE id = rid;
+    verdict := 'stored';
+  EXCEPTION WHEN check_violation THEN verdict := 'refused';
+  END;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('082: a pick that is not a category key is refused', verdict, 'refused'),
+    ('082: a client may write the pick',
+     has_column_privilege('anon', 'rooms', 'draft_pick', 'UPDATE')::text, 'true'),
+    ('082: and still may not write the phase',
+     has_column_privilege('anon', 'rooms', 'game_phase', 'UPDATE')::text, 'false');
+
+  DELETE FROM rooms WHERE id = rid;
 END $$;
 
 

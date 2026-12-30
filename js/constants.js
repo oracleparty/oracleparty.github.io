@@ -4,9 +4,21 @@
 // ============================================
 
 // === TIMING (ms) ===
+// Draft and Random rooms: how long the category wheel spins before 3-2-1.
+// The host stamps the countdown this far in the future, so every phone's
+// wheel ends on the same server moment.
+export const CATEGORY_SPIN_MS = 4800;
+// "Spin: Every question": the subject card before each question. Added to the
+// question's sync buffer, before the clock is stamped, so it costs no answer time.
+export const SUBJECT_CARD_MS = 1800;
 export const COUNTDOWN_DELAY_MS = 500;
 export const COUNTDOWN_STEP_MS = 900;
 export const TIMER_GRACE_MS = 500;
+// How long typing must pause before what is typed is saved as a DRAFT on the
+// server (migration 081). Short enough that the last word is almost always in
+// before the clock runs out; long enough that a fast typist sends a few
+// requests a round rather than one per letter.
+export const DRAFT_SAVE_DEBOUNCE_MS = 1200;
 // How long past the clock before a NON-CONTROLLING phone asks the server to end
 // the round itself (migration 056). The host still ends its own rounds at
 // TIMER_GRACE_MS above, exactly as before; this is the backstop for a host whose
@@ -40,6 +52,16 @@ export const CLAP_POLL_MS = 3000;
 // Generous, because a false timeout costs accuracy on a number the server is
 // better at, and because the stamp normally lands in well under a second.
 export const CLOCK_STAMP_TIMEOUT_MS = 4000;
+
+// HOW LONG A DEPUTY WAITS FOR THE HOST'S CLOCK STAMP BEFORE STAMPING ITSELF.
+//
+// Only the host stamped a round's clock, so while the host was away (before
+// promotion) every round sat on a full, unmoving timer until op_advance_phase's
+// repair started it ~8-10s late (stress playtest 2026-11-06, scenario-hostleaves).
+// The deputy already advances the game; it now also starts the clock — but only
+// if no stamp for this round has arrived by then, because op_start_clock
+// re-stamps unconditionally and a second stamp would reset a running timer.
+export const DEPUTY_CLOCK_WAIT_MS = 2000;
 
 // HOW LONG THE FINAL QUESTION'S DIFFICULTY SWAP MAY TAKE BEFORE WE GIVE UP ON IT.
 //
@@ -110,6 +132,12 @@ export const WAGER_AUTO_SKIP_MS = 1000;
 // question and typing an answer, and a 60-second one would be absurd for
 // choosing between three buttons.
 export const FINAL_WAGER_TIMER_SECONDS = 20;
+
+// The final QUESTION runs this much longer than the room's question timer
+// (owner, 2026-11-02: "add 15 seconds to all final questions"). The server's
+// op_round_seconds (migration 080) says the same number; change both or the
+// screen and the database disagree about when the round is over.
+export const FINAL_QUESTION_EXTRA_SECONDS = 15;
 // A room whose players have ALL been silent this long has nobody in it. Far
 // longer than the in-game stale timeout on purpose: this deletes a whole room
 // rather than one seat, and the heartbeat runs every 15 seconds, so 20 minutes
@@ -187,12 +215,6 @@ export const MIN_QUESTIONS_FOR_ACCURACY = 20;
 export const MIN_QUESTIONS_FOR_CATEGORY = 10;
 export const FUZZY_MATCH_THRESHOLD = 0.25;
 export const MIN_WORD_LENGTH_LASTNAME = 3;
-
-// === TIER SCORES ===
-export const TIER_ORACLE = 6.5;
-export const TIER_MASTER = 5.5;
-export const TIER_SCHOLAR = 4.5;
-export const TIER_APPRENTICE = 3.0;
 
 // === LOYALTY (days) ===
 export const LOYAL_DAYS = 30;

@@ -8,7 +8,7 @@ import { logger } from '../logger.js';
 import { presenceNeedsRebuild } from '../presence-health.js';
 import { shouldSyncPhase } from './phase-order.js';
 import { shouldAdoptRoomClock } from './timer-helpers.js';
-import { LOBBY_POLL_INTERVAL, STALE_CHECK_INTERVAL, STATE_SYNC_INTERVAL, HEARTBEAT_DB_INTERVAL_MS, PLAYER_INIT_WAIT_MS, PLAYER_READY_CONFIRM_MS, STALE_TIMEOUT_MS, AWAY_GRACE_MS } from '../constants.js';
+import { CATEGORY_SPIN_MS, LOBBY_POLL_INTERVAL, STALE_CHECK_INTERVAL, STATE_SYNC_INTERVAL, HEARTBEAT_DB_INTERVAL_MS, PLAYER_INIT_WAIT_MS, PLAYER_READY_CONFIRM_MS, STALE_TIMEOUT_MS, AWAY_GRACE_MS } from '../constants.js';
 import {
   setPhaseOnServer,
   claimSeat,
@@ -40,22 +40,29 @@ import {
   appendUsedQuestionIds,
   fetchAllOpenQuestions,
   fetchExclusiveWildCardQuestions,
+  fetchQuestionsForSubjects,
   fetchQuestionFeedback
 } from '../supabase.js';
-import { getDisplayName, ensureDisplayName, ensureAnonymousIdentity, initAuth, getCurrentUser, getAuthUserId, getVoterId,
+import { isSpinRoom, spinsEveryQuestion, spinWeights, pickWeighted, pickSequence, questionSubject } from '../draft-logic.js';
+import { cancelCategorySpin, cancelSubjectCard } from './category-spin.js';
+import { getDisplayName, seatTitle, ensureDisplayName, ensureAnonymousIdentity, initAuth, getCurrentUser, getAuthUserId, getVoterId,
          rememberSeat, recallSeat } from '../auth.js';
+import { loadTitleWords } from '../title-content.js';
+import { repaintTitleColours } from '../titles.js';
 import { initHonkSystem, sendHonk, destroyHonkSystem, attachHonkSoundToggle } from '../honk.js';
 import { initTypingIndicator, destroyTypingIndicator } from '../typing.js';
 import { initKeyboardInset } from '../keyboard-inset.js';
 import { updatePresence } from '../presence.js';
 import { attachProfileCardHandler } from '../profile.js';
 import {
-  state, isPlayerAway,
+  state, isPlayerAway, roundTimerSeconds,
   resolveFieldMap,
   _flagMenuCloseHandler, setFlagMenuCloseHandler,
   _isLeaving, setIsLeaving,
   _syncInFlight, setSyncInFlight,
   _qbFeedback,
+  readMayPredateOwnAdvance,
+  noteDraftPick,
 } from './state.js';
 import { buildDisqualifiedSet, buildUsedWagersMap, answersForCurrentGame } from './scoring-helpers.js';
 import {
@@ -69,12 +76,13 @@ import {
 import {
   showQuestionScreen,
   registerShowRevealScreen, registerRevealHelpers, registerResyncWithRoom,
+  sendDraftAnswer,
 } from './question.js';
 import {
   showRevealScreen, enableRevealButton,
   enableNextQuestion, updateRevealButtonText, placeHostReview,
   updateHonkBadges, handleNextQuestion, initFeedbackListeners,
-  handleClapChange,
+  handleClapChange, catchUpAnswerFrom,
   registerScoresRef as registerRevealScoresRef,
 } from './reveal.js';
 import {
@@ -253,7 +261,7 @@ async function init() {
     if (authUser?.profile) {
       extras.avatarColor = authUser.profile.avatar_color;
       extras.avatarEmoji = authUser.profile.avatar_emoji;
-      extras.title = authUser.profile._cachedTitle || null;
+      extras.title = await seatTitle();
     }
 
     const stale = Date.now() - STALE_TIMEOUT_MS;
@@ -383,11 +391,20 @@ async function init() {
   initTypingIndicator(state.room.id, state.room.playerId, getDisplayName(), updateTypingUI);
 
   // Honk system
-  initHonkSystem(state.room.id, state.room.playerId, () => {
+  // Every worn title on this page colours its words by rarity; owner-written
+  // words arrive by fetch, so repaint once they land.
+  loadTitleWords().then(() => repaintTitleColours()).catch(() => {});
+  initHonkSystem(state.room.id, state.room.playerId, (_t, _n, fromId) => {
     // Re-render visible player rows to update honk badges
     updateHonkBadges();
+    // A honk from somebody still drawn as answering means their answer is on
+    // its way — honk buttons only exist once you have submitted. Fetch it
+    // rather than leave them "Waiting…" while they honk (owner, 2026-11-03).
+    catchUpAnswerFrom(fromId);
   });
-  attachHonkSoundToggle($('#btn-honk-sound'));
+  // One switch in every screen's top bar (owner, 2026-11-03: the chat bar's
+  // was hidden while answering, the one moment Chaos honks reach you).
+  document.querySelectorAll('.honk-sound-toggle').forEach(attachHonkSoundToggle);
 
   // Honk click handler (event delegation on scores + results containers)
   // Note: #reveal-answers is NOT included here because renderRevealAnswers()
@@ -445,6 +462,7 @@ async function initHostGame(roomSnapshot = null) {
   // reading it again here, and a third time for the used question ids below,
   // was two round trips in front of every game's first question.
   const roomData = roomSnapshot || (await fetchRoom(state.room.id)).data;
+  noteDraftPick(roomData);
   if (roomData && roomData.question_ids && roomData.question_ids.length > 0 && roomData.game_phase && roomData.game_phase !== 'lobby') {
     // Reconnect to existing game
     // question_ids has N+1 entries (N regular + 1 final wager)
@@ -512,10 +530,27 @@ async function initHostGame(roomSnapshot = null) {
   // Fetch totalQuestions + 1 (extra for final wager round) with smart selection
   const subcategory = state.room.subcategory || null;
   let questions;
+  let spinPick = null;
   if (subcategory === '__all_questions__') {
     questions = await fetchAllOpenQuestions(state.totalQuestions + 1, excludeIds, playerUserIds);
   } else if (subcategory === '__true_wild_card__') {
     questions = await fetchExclusiveWildCardQuestions(state.totalQuestions + 1, excludeIds);
+  } else if (isSpinRoom(state.room)) {
+    // THE SPIN. Decided here, once, on the host's phone, from the moves on the
+    // seats (Draft) or evenly (Random); every other phone is told the result
+    // through rooms.draft_pick and only animates towards it.
+    const weights = spinWeights(state.room, state.players);
+    if (spinsEveryQuestion(state.room)) {
+      // "Spin: Every question": a subject is drawn for each question. The big
+      // wheel still plays once, landing on question 1's subject; later
+      // questions roll their subject in the header.
+      const subjects = pickSequence(weights, state.totalQuestions + 1);
+      questions = await fetchQuestionsForSubjects(subjects, excludeIds, playerUserIds);
+      spinPick = questionSubject(weights, questions[0]?.categories) || subjects[0];
+    } else {
+      spinPick = pickWeighted(weights);
+      questions = await fetchQuestionsByCategory(spinPick, state.totalQuestions + 1, excludeIds, playerUserIds, null);
+    }
   } else {
     questions = await fetchQuestionsByCategory(state.room.category, state.totalQuestions + 1, excludeIds, playerUserIds, subcategory);
   }
@@ -572,8 +607,17 @@ async function initHostGame(roomSnapshot = null) {
 
   // Track these question IDs as used (persists across Play Again — no repeats)
   appendUsedQuestionIds(state.room.id, questionIds);
-  const countdownStartedAt = new Date(Date.now() + state.serverTimeOffset).toISOString();
+  // A spin room's countdown is stamped in the FUTURE by the length of the
+  // wheel, so the wheel plays in front of 3-2-1 and ends on one server moment
+  // for everybody. showCountdownScreen already waits out a stamp that has not
+  // arrived yet.
+  // An every-question game has no wheel here: one wheel before question 1 read
+  // as "this is the subject for the game" (owner, 2026-11-17). Each question
+  // shows its own subject card instead (question.js).
+  const wheelMs = spinPick && !spinsEveryQuestion(state.room) ? CATEGORY_SPIN_MS : 0;
+  const countdownStartedAt = new Date(Date.now() + state.serverTimeOffset + wheelMs).toISOString();
   state.countdownStartedAt = countdownStartedAt;
+  if (spinPick) state.room.draftPick = spinPick;
   // DATA FIRST, PHASE SECOND. Clients act on the phase — they re-read the
   // question list when it arrives — so the list and the countdown stamp have to
   // be there before anybody is told to start. The same ordering the final
@@ -583,7 +627,8 @@ async function initHostGame(roomSnapshot = null) {
   // it, and since migration 061 it is not a column a client may write at all.
   await updateGameState(state.room.id, {
     question_ids: questionIds,
-    countdown_started_at: countdownStartedAt
+    countdown_started_at: countdownStartedAt,
+    ...(spinPick ? { draft_pick: spinPick } : {})
   });
   if (!await setPhaseOnServer(state.room.id, state.room.playerId, null, 'countdown', 0)) {
     await updateGameState(state.room.id, { game_phase: 'countdown' });
@@ -701,6 +746,7 @@ async function applyGameState(roomData) {
   if (roomData.question_started_at) {
     state.questionStartedAt = roomData.question_started_at;
   }
+  noteDraftPick(roomData);
   if (roomData.countdown_started_at) {
     state.countdownStartedAt = roomData.countdown_started_at;
   }
@@ -754,6 +800,7 @@ function handleBackButton() {
 
 function handleUnload() {
   if (_isLeaving) return;
+  sendDraftAnswer();
   // Soft disconnect: mark player as disconnected but DON'T delete.
   // Refresh will resume via sessionStorage; tab close will be cleaned up
   // by stale check after DISCONNECTED_TIMEOUT_MS.
@@ -918,6 +965,9 @@ async function beatPresence() {
 }
 
 function handleVisibilityChange() {
+  // Whatever is typed goes to the server now: a phone that is put down may not
+  // be running when this round's timer auto-submits (owner, 2026-11-02).
+  if (document.hidden) sendDraftAnswer();
   if (!state.presenceChannel) return;
   // Coming back is exactly when the channel is most likely to be dead, so heal
   // here rather than waiting up to 15s for the next beat — that wait is the
@@ -925,6 +975,7 @@ function handleVisibilityChange() {
   beatPresence();
 
   if (document.hidden) {
+    // (The typed answer was already sent as a draft at the top.)
     // Track that we went hidden — syncToCurrentState needs to know
     state._wasHidden = true;
     return;
@@ -955,6 +1006,7 @@ async function syncToCurrentState() {
   if (_syncInFlight) return; // Prevent overlapping syncs
   setSyncInFlight(true);
   try {
+    const issuedAt = Date.now();
     const { data: roomData } = await fetchRoom(state.room.id);
     if (!roomData || !roomData.game_phase) return;
 
@@ -963,6 +1015,23 @@ async function syncToCurrentState() {
       setIsLeaving(true);
       cleanup();
       navigateWithFadeReplace('lobby.html');
+      return;
+    }
+
+    // A READ OLDER THAN THIS PHONE'S OWN ADVANCE IS NOT NEWS (stress playtest,
+    // 2026-11-06). The direction rule below was only ever asked when the ROUND
+    // matched: a room one round BEHIND this phone was adopted outright. That is
+    // exactly what a read taken while this phone's own Next Question is still
+    // being written looks like — on a 1500ms link the 60-second poll landed in
+    // that gap, the host went back to the scoreboard, the phase write announced
+    // the old round again and Next was refused for good. See trackOwnAdvance.
+    if (Number.isInteger(roomData.current_question)
+        && roomData.current_question < state.currentQuestion
+        && readMayPredateOwnAdvance(issuedAt)) {
+      logger.warn('Game', 'ignoring a room read older than this phone\'s own advance', {
+        room: `${roomData.game_phase}@${roomData.current_question}`,
+        phone: `${state.gamePhase}@${state.currentQuestion}`,
+      });
       return;
     }
 
@@ -1046,9 +1115,10 @@ async function syncToCurrentState() {
         if (shouldSyncPhase(state.gamePhase, roomData.game_phase)) {
           // Sync timestamps before transitioning
           if (shouldAdoptRoomClock({ phase: roomData.game_phase, stampedAt: roomData.question_started_at,
-                                     serverTimeOffset: state.serverTimeOffset, timerSeconds: state.timerSeconds })) {
+                                     serverTimeOffset: state.serverTimeOffset, timerSeconds: roundTimerSeconds(roomData.game_phase) })) {
             state.questionStartedAt = roomData.question_started_at;
           }
+          noteDraftPick(roomData);
           if (roomData.countdown_started_at) state.countdownStartedAt = roomData.countdown_started_at;
           if (['final_wager', 'final_question', 'difficulty_vote'].includes(roomData.game_phase)) {
             state.isFinalWagerRound = true;
@@ -1070,11 +1140,12 @@ async function syncToCurrentState() {
     // host wrote `reveal` and the round was over before anybody typed.
     // See shouldAdoptRoomClock.
     if (shouldAdoptRoomClock({ phase: roomData.game_phase, stampedAt: roomData.question_started_at,
-                               serverTimeOffset: state.serverTimeOffset, timerSeconds: state.timerSeconds })) {
+                               serverTimeOffset: state.serverTimeOffset, timerSeconds: roundTimerSeconds(roomData.game_phase) })) {
       state.questionStartedAt = roomData.question_started_at;
     } else {
       state.questionStartedAt = null;
     }
+    noteDraftPick(roomData);
     if (roomData.countdown_started_at) {
       state.countdownStartedAt = roomData.countdown_started_at;
     }
@@ -1129,6 +1200,8 @@ async function syncToCurrentState() {
 // ============================================
 
 function cleanup() {
+  cancelCategorySpin(document.getElementById('category-spin-overlay'));
+  cancelSubjectCard(document.getElementById('subject-card'));
   window.removeEventListener('popstate', handleBackButton);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   // (ResizeObserver removed — chat is now inline flex, no positioning needed)
@@ -1199,6 +1272,10 @@ function cleanup() {
   if (state.finalWagerTimerId) {
     clearInterval(state.finalWagerTimerId);
     state.finalWagerTimerId = null;
+  }
+  if (state._draftTimerId) {
+    clearTimeout(state._draftTimerId);
+    state._draftTimerId = null;
   }
   if (state.feedbackFadeTimer) {
     clearTimeout(state.feedbackFadeTimer);

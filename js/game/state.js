@@ -4,8 +4,12 @@
 // ============================================
 
 import { CATEGORY_META, resolveCategoryLabel } from '../categories.js';
+import {
+  DRAFT_ICON, DRAFT_LABEL, RANDOM_ICON, RANDOM_LABEL, DRAFT_CATEGORIES, isSpinRoom, isDraftRoom,
+  spinsEveryQuestion, spinWeights, questionSubject, validPick
+} from '../draft-logic.js';
 import { answersForCurrentGame } from './scoring-helpers.js';
-import { AWAY_GRACE_MS } from '../constants.js';
+import { AWAY_GRACE_MS, FINAL_QUESTION_EXTRA_SECONDS } from '../constants.js';
 import { transitionScreens } from '../utils.js';
 
 // --- State ---
@@ -18,6 +22,10 @@ export const state = {
   totalQuestions: 0,
   timerSeconds: 30,
   usedWagers: new Map(), // Map<wagerValue, isCorrect> for green/red styling
+  // round -> { wager, correct } from this phone's own ACCEPTED submits, so a
+  // scores read that predates one cannot hand its bet back. See
+  // reconcileUsedWagers in question.js.
+  _myWagerByRound: new Map(),
   currentWager: null,
   hasSubmitted: false,
   onRevealScreen: false,
@@ -65,6 +73,7 @@ export const state = {
   presenceReady: false,
   awayTimestamps: new Map(), // player ID → Date.now() when first seen as away
   feedbackFadeTimer: null,
+  _draftTimerId: null,
   // The host review, which is ONE VOTE PER GAME rather than per round — so it
   // lives here rather than being re-read for each question. 'up' | 'down' | null.
   hostVote: null,
@@ -89,6 +98,11 @@ export const state = {
   // host's clock stamp waits on it — see showQuestionScreen. Null at every
   // other moment.
   _roomWritePending: null,
+  // A ROUND THIS PHONE HAS ANNOUNCED AND THE ROOM HAS NOT HEARD YET — see
+  // trackOwnAdvance. How many such writes are out, and when the last one came
+  // back. Unlike _roomWritePending, nothing consumes these early.
+  _ownAdvances: 0,
+  _ownAdvanceSettledAt: 0,
   // WHICH ROUND HAS ALREADY BEEN ADVANCED OUT OF, and whether an advance is
   // in flight right now.
   //
@@ -299,6 +313,43 @@ export function beginRoundClock({ keepStamp = false } = {}) {
     : Date.now() + state.serverTimeOffset;
 }
 
+/**
+ * THIS PHONE IS AHEAD OF THE ROOM WHILE ITS OWN ADVANCE IS BEING WRITTEN
+ * (stress playtest, 2026-11-06).
+ *
+ * Next Question and Reveal Question move this phone to the new round at once
+ * and write the room behind it. On a 1500ms link that is a couple of seconds in
+ * which the room still says the old round — and a room read taken then
+ * (the 60-second poll, a return from another app) used to be believed: the
+ * host went BACKWARDS to the scoreboard, and the phase write, reading the round
+ * after its own await, announced the old round again. `_advancedFrom` then
+ * refused every later Next and the game was stuck for good
+ * (scenario-badnetwork --lag=1500 --on=Alice, 3 runs in 3).
+ *
+ * Every optimistic round advance hands its write here; readMayPredateOwnAdvance
+ * then says whether a read could describe the room from BEFORE that write.
+ */
+export function trackOwnAdvance(write) {
+  state._ownAdvances += 1;
+  const settle = () => {
+    state._ownAdvances = Math.max(0, state._ownAdvances - 1);
+    state._ownAdvanceSettledAt = Date.now();
+  };
+  Promise.resolve(write).then(settle, settle);
+  return write;
+}
+
+/**
+ * Could a room read sent at `issuedAt` be older than this phone's own advance?
+ * Yes while one is still being written, or if one came back after the read
+ * was sent (the read may have reached the database first). Ignoring such a read
+ * is harmless — Realtime and the next poll carry the truth — while believing it
+ * is what stranded the game.
+ */
+export function readMayPredateOwnAdvance(issuedAt) {
+  return state._ownAdvances > 0 || state._ownAdvanceSettledAt >= issuedAt;
+}
+
 // --- Question field name resolution ---
 let FIELD_MAP = null;
 
@@ -322,6 +373,30 @@ export function resolveFieldMap(question) {
 }
 
 export function getQuestionText(q) { return q[FIELD_MAP.text] || ''; }
+
+/**
+ * WHAT THIS PHONE ACTUALLY SENT, per round (owner, 2026-11-03: "my friend
+ * didn't type an answer, and somehow it answered Scorpio for him"). Not found
+ * by reading, so it is recorded instead: the round is noted when its question
+ * is drawn on this page, every text this page sends is noted, and the reveal
+ * reports its own row if it shows text this page never sent. A page that was
+ * reloaded mid-round never noted the round, so it is never asked.
+ */
+const _sent = new Map();
+const _roundKey = (n, qid) => `${n}|${qid || ''}`;
+export function noteRoundShown(n, qid) {
+  const k = _roundKey(n, qid);
+  if (!_sent.has(k)) _sent.set(k, new Set());
+}
+export function noteAnswerSent(n, qid, text) {
+  const set = _sent.get(_roundKey(n, qid));
+  if (set) set.add(String(text ?? '').trim().toLowerCase());
+}
+/** null = this page cannot tell (it never showed the round). */
+export function sentThisRound(n, qid) {
+  const set = _sent.get(_roundKey(n, qid));
+  return set ? [...set] : null;
+}
 export function getCorrectAnswer(q) { return q[FIELD_MAP.correct] || ''; }
 export function getAlternates(q) { return q[FIELD_MAP.alternates] || []; }
 export function getDifficulty(q) { return q[FIELD_MAP.difficulty] || 'medium'; }
@@ -358,8 +433,67 @@ export function canJudge() {
 export function getCategoryLabel() {
   if (!state.room) return '?';
   const meta = CATEGORY_META[state.room.category] || { icon: '?', label: state.room.category };
+  // A Draft or Random room plays the subject its spin landed on; before the
+  // spin it has only its own name.
+  if (isSpinRoom(state.room)) {
+    // An every-question game has no one subject: its name is the mode's.
+    const pick = spinsEveryQuestion(state.room) ? null : validPick(state.room.draftPick);
+    if (pick) return `${CATEGORY_META[pick].emoji || CATEGORY_META[pick].icon} ${CATEGORY_META[pick].label}`;
+    return isDraftRoom(state.room) ? `${DRAFT_ICON} ${DRAFT_LABEL}` : `${RANDOM_ICON} ${RANDOM_LABEL}`;
+  }
   const label = resolveCategoryLabel(state.room.category, state.room.subcategory);
   return `${meta.emoji || meta.icon} ${label}`;
+}
+
+/**
+ * The subject this game is actually asking. A Draft or Random room is stored
+ * as Wild Card; what it PLAYS is the spin's pick, and that is what belongs in
+ * play counts, game history and the final-question swap.
+ */
+export function playedCategory() {
+  if (!state.room) return null;
+  if (isSpinRoom(state.room) && !spinsEveryQuestion(state.room)) {
+    return validPick(state.room.draftPick) || state.room.category;
+  }
+  return state.room.category;
+}
+
+/**
+ * The subject ONE question was drawn for, in a Draft or Random room; null in
+ * any other room. A single-spin game has one answer for every question. An
+ * every-question game reads it off the question (see questionSubject).
+ */
+export function subjectOfQuestion(question) {
+  if (!state.room || !isSpinRoom(state.room)) return null;
+  if (!spinsEveryQuestion(state.room)) return validPick(state.room.draftPick);
+  return questionSubject(spinWeights(state.room, state.players), question?.categories);
+}
+
+const subjectText = c => `${CATEGORY_META[c]?.emoji || CATEGORY_META[c]?.icon || ''} ${CATEGORY_META[c]?.label || c}`.trim();
+
+/** The header for one question: its own subject where it has one, else the room's label. */
+export function getQuestionCategoryLabel(question) {
+  const subject = subjectOfQuestion(question);
+  return subject ? subjectText(subject) : getCategoryLabel();
+}
+
+/** The subject card for one question of an every-question game: where it lands, and what it rolls through. */
+export function subjectCardFor(question) {
+  if (!state.room || !spinsEveryQuestion(state.room)) return null;
+  const subject = subjectOfQuestion(question);
+  if (!subject) return null;
+  const weights = spinWeights(state.room, state.players);
+  const face = c => ({ emoji: CATEGORY_META[c]?.emoji || CATEGORY_META[c]?.icon || '', label: CATEGORY_META[c]?.label || c });
+  return { winner: face(subject), options: DRAFT_CATEGORIES.filter(c => weights[c] > 0).map(face) };
+}
+export function playedSubcategory() {
+  if (!state.room || isSpinRoom(state.room)) return null;
+  return state.room.subcategory || null;
+}
+
+/** Take the spin's result off a room row, wherever one is read. */
+export function noteDraftPick(row) {
+  if (state.room && row && row.draft_pick !== undefined) state.room.draftPick = row.draft_pick || null;
 }
 
 // --- Feedback cache (shared between reveal + review) ---
@@ -415,4 +549,66 @@ export function isPlayerAway(id) {
  */
 export function currentGameAnswers(rows) {
   return answersForCurrentGame(rows, state.questions);
+}
+
+// ============================================
+// A HOST'S VERDICT, WHILE IT IS ON ITS WAY
+//
+// Reported 2026-11-01: "I tapped once to change it to correct, but visually it
+// flipped two more times." Every phone calls record_round_history at the
+// reveal, and that function UPDATEs every answer row in the room — so Realtime
+// sends each row out again. On a slow database that save can still be in
+// flight when the host taps: its echo carries the verdict from BEFORE the tap
+// and lands after it, painting "incorrect" back over the host's "correct",
+// and then the host's own write echoes and paints "correct" again. Two flips
+// from one tap. (A second tap while the first was saving was worse: it read
+// the already-flipped verdict and flipped it back for real.)
+//
+// So a toggle is LOCKED while its write is out (judgementBusy), and an echo
+// that disagrees with what the host last chose is the past arriving late and
+// is not drawn (staleJudgementEcho) — until an echo that AGREES arrives, which
+// is the host's own write coming back; after that every echo is news again
+// (a co-host's change, say). JUDGEMENT_ECHO_WINDOW_MS bounds it if the
+// agreeing echo is never seen. Display only: the database holds the score.
+// ============================================
+const _judgementIntent = new Map();   // answer id -> { correct, busy, until }
+export const JUDGEMENT_ECHO_WINDOW_MS = 15000;
+
+export function judgementBusy(answerId) {
+  return !!_judgementIntent.get(String(answerId))?.busy;
+}
+export function beginJudgement(answerId, correct) {
+  _judgementIntent.set(String(answerId), { correct: !!correct, busy: true, until: Infinity });
+}
+/** The write answered. `correct` is what now stands (the old value on a refusal). */
+export function endJudgement(answerId, correct, now = Date.now()) {
+  const key = String(answerId);
+  const prev = _judgementIntent.get(key);
+  // Its echo already came back while the write was out: nothing left to guard.
+  if (prev?.echoed && prev.correct === !!correct) { _judgementIntent.delete(key); return; }
+  _judgementIntent.set(key, { correct: !!correct, busy: false, until: now + JUDGEMENT_ECHO_WINDOW_MS });
+}
+export function staleJudgementEcho(row, now = Date.now()) {
+  if (!row || row.id == null || row.is_correct === undefined) return false;
+  const key = String(row.id);
+  const i = _judgementIntent.get(key);
+  if (!i) return false;
+  if (now > i.until) { _judgementIntent.delete(key); return false; }
+  if (!!row.is_correct === i.correct) {
+    // The host's own write has come back. Nothing after it is stale.
+    if (i.busy) i.echoed = true; else _judgementIntent.delete(key);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * How long a round's clock runs, in seconds. The room's question timer, plus
+ * FINAL_QUESTION_EXTRA_SECONDS on the final question. One rule for every reader
+ * of the clock — the bar, the expiry, and whether a room's stamp is still live
+ * — mirroring op_round_seconds on the server (migration 080).
+ */
+export function roundTimerSeconds(phase = state.gamePhase) {
+  const base = state.timerSeconds || 30;
+  return phase === 'final_question' ? base + FINAL_QUESTION_EXTRA_SECONDS : base;
 }

@@ -19,6 +19,20 @@
     // top of each page's init().
     window.__appBootGuard = setTimeout(function () {
       if (window.__appReady) return;
+      // SELF-REPAIR, ONCE. Right after an update a phone can hold a broken mix
+      // of old and new saved files (2026-10-30: the owner's phone, fine in a
+      // private tab). Throw away the offline copies and the service worker and
+      // reload once before blaming the connection.
+      try {
+        if (!sessionStorage.getItem('op_boot_repair')) {
+          sessionStorage.setItem('op_boot_repair', '1');
+          var jobs = [];
+          if (window.caches) jobs.push(caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); }));
+          if (navigator.serviceWorker) jobs.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); }));
+          Promise.all(jobs).catch(function () {}).then(function () { location.reload(); });
+          return;
+        }
+      } catch (e) { /* storage blocked: fall through to the message */ }
       document.body.style.opacity = '1';
       document.body.innerHTML =
         '<div style="min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px;text-align:center;font-family:system-ui,-apple-system,sans-serif;color:#3a3530;background:#F8F7F4;">' +
@@ -32,7 +46,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;0,9..144,700;0,9..144,800;0,9..144,900;1,9..144,400&family=Plus+Jakarta+Sans:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap">
-  <link rel="stylesheet" href="css/style.css?v=20261029g">
+  <link rel="stylesheet" href="css/style.css?v=20261119b">
 </head>
 <body style="opacity:0">
 
@@ -58,6 +72,16 @@
         </div>
         <div id="category-grid" class="category-grid">
           <!-- JS populates category cards -->
+        </div>
+        <div id="spin-entries" class="spin-entries hidden">
+          <button id="btn-draft" class="draft-entry" type="button">
+            <span class="draft-entry__icon" aria-hidden="true">🗳️</span>
+            <span class="draft-entry__title">Draft</span>
+          </button>
+          <button id="btn-random" class="draft-entry" type="button">
+            <span class="draft-entry__icon" aria-hidden="true">🎰</span>
+            <span class="draft-entry__title">Random</span>
+          </button>
         </div>
         <div class="placeholder-section">
           <p class="placeholder-section__title">Community Packs</p>
@@ -86,6 +110,14 @@
         <div class="selected-category__icon"></div>
         <div class="selected-category__name"></div>
         <div class="selected-category__count"></div>
+      </div>
+
+      <div class="settings-group hidden" data-spin-setting>
+        <div class="settings-group__label">Spin</div>
+        <div class="toggle-group" data-setting="spinEvery">
+          <button class="toggle-option active" data-value="0">Once</button>
+          <button class="toggle-option" data-value="1">Every question</button>
+        </div>
       </div>
 
       <div class="settings-group">
@@ -124,7 +156,6 @@
           <button class="toggle-option" data-value="8">Slow</button>
           <button class="toggle-option" data-value="4">Fast</button>
         </div>
-        <p class="settings-group__hint">Auto-advances between rounds after host reveals answers.</p>
       </div>
 
       <div class="settings-group hidden" data-chaos-setting>
@@ -133,7 +164,6 @@
           <button class="toggle-option active" data-value="0">Off</button>
           <button class="toggle-option" data-value="1">On 🔥</button>
         </div>
-        <p class="settings-group__hint">Honks sound and show even while people are answering. Everyone can see it's on.</p>
       </div>
 
       <button id="btn-host-game" class="btn btn-primary btn-block">Host Game</button>
@@ -154,7 +184,7 @@
   <!-- ===== DISPLAY NAME MODAL (for direct navigation) ===== -->
   <div id="display-name-modal" class="modal-overlay">
     <div class="modal">
-      <h2 class="modal__title">Who Goes There?</h2>
+      <h2 class="modal__title">Your name</h2>
       <input
         type="text"
         id="display-name-input"
@@ -167,12 +197,12 @@
       >
       <p id="display-name-error" style="color: var(--color-danger); font-size: var(--text-sm); margin-top: var(--space-sm); min-height: 1.2em;"></p>
       <button class="btn btn-primary btn-block" id="display-name-submit" style="margin-top: var(--space-lg);">Continue</button>
-      <p class="name-modal__account">Have an account? <button type="button" class="name-modal__link" id="display-name-signin">Sign in</button><br>New here? <button type="button" class="name-modal__link" id="display-name-signup">Create an account</button></p>
+      <p class="name-modal__account"><button type="button" class="name-modal__link" id="display-name-signin">Sign in</button> · <button type="button" class="name-modal__link" id="display-name-signup">Create account</button></p>
     </div>
   </div>
 
   <!-- ===== SCRIPTS ===== -->
-  <script type="module" src="js/host.js?v=20261029g"></script>
+  <script type="module" src="js/host.js?v=20261119b"></script>
 
   <!-- Glyph tuner: visit host.html?tune=𓂀 (or any hiero) to get live sliders -->
   <script>

@@ -14,7 +14,12 @@ on:
 
 jobs:
   playtest-game:
-    runs-on: ubuntu-latest
+    # PINNED, not ubuntu-latest. On 2026-11-15 "latest" became Ubuntu 26.04 and
+    # Playwright 1.59 refuses to install Chromium there ("does not support
+    # chromium on ubuntu26.04-x64"), so every robot job died in 15 seconds
+    # before running a single scenario. Move this only together with a
+    # Playwright version that supports the newer image.
+    runs-on: ubuntu-24.04
     # THE SUITE OUTGREW 25 MINUTES, AND A TIMEOUT IS NOT A FAILURE — GitHub
     # cancels the job, which reads as "cancelled" rather than red, and the last
     # four steps simply never ran. That happened on 2026-09-01: fifteen steps
@@ -43,28 +48,41 @@ jobs:
       # phone viewport.
       - run: npx playwright install --with-deps chromium
 
+      # EVERY STEP RUNS EVEN IF ONE BEFORE IT FAILED (2026-11-06). The lobby
+      # robot's known intermittent leave-and-rejoin failure (on record since
+      # 09-07) is the first step, and when it fired every game robot after it
+      # was SKIPPED — run 619 tested nothing else. The job is still red on any
+      # failure; it just no longer hides the others' results.
       - name: Lobby — host and two players see each other
+        if: ${{ !cancelled() }}
         run: node tests/harness/scenario-lobby.mjs
 
       - name: Full game — completion, score agreement, channel cleanup
+        if: ${{ !cancelled() }}
         run: node tests/harness/scenario-fullgame.mjs
 
       - name: Nasty — host away, rejoin, simultaneous answers
+        if: ${{ !cancelled() }}
         run: node tests/harness/scenario-nasty.mjs
 
       - name: Play Again — second game, room reset, no state leakage
+        if: ${{ !cancelled() }}
         run: node tests/harness/scenario-playagain.mjs
 
       - name: Social — chat, honks, score editing, question review
+        if: ${{ !cancelled() }}
         run: node tests/harness/scenario-social.mjs
 
       - name: Join — public listing, privacy, hot join, bad codes
+        if: ${{ !cancelled() }}
         run: node tests/harness/scenario-join.mjs
 
       - name: Feedback — votes, flags, and timer expiry scoring
+        if: ${{ !cancelled() }}
         run: node tests/harness/scenario-feedback.mjs
 
       - name: Co-host — promote, demote, and gated controls
+        if: ${{ !cancelled() }}
         run: node tests/harness/scenario-cohost.mjs
 
 
@@ -73,7 +91,7 @@ jobs:
   # more. Two jobs on two runners finish in about half the time, and a
   # timeout here is a CANCEL, which reads as grey rather than red.
   playtest-accounts-and-network:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # pinned: see the note on the first job
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -94,6 +112,11 @@ jobs:
       # game and that a lobby of guests cannot reproduce.
       - name: Accounts — profile, leaderboard, friends, signed-in lobby
         run: node tests/harness/scenario-account.mjs
+
+      # The Title Builder's pairing rule: a rank may only sit beside a reel-2
+      # word whose subject you reached that step in.
+      - name: Titles — the rank pairing rule
+        run: node tests/harness/scenario-titles.mjs
 
       # The admin dashboard, gated on is_admin and unreachable until the
       # harness could sign in. Includes the check that matters most in this
@@ -162,11 +185,31 @@ jobs:
       - name: Chaos mode — honks while answering, and a player's own sound switch
         run: node tests/harness/scenario-chaos.mjs
 
+      # Draft and Random (082): one spin at Start picks the game's subject. In
+      # a Draft lobby each player wants or bans one category first. The odds
+      # are unit tested; this checks the pick reaches every phone and the game
+      # is built from it, and that "Spin: Every question" draws a subject per
+      # question and rolls it in the header.
+      - name: Draft and Random — moves show live, the wheel lands, the game follows
+        run: node tests/harness/scenario-categorydraft.mjs
+
       # The clock runs out on somebody who did not answer and the host has not
       # pressed Reveal yet. Reported 2026-10-27: the host read "Waiting..." for
       # the friend every time, as though the round were waiting on them.
       - name: Time's up — nobody reads Waiting once the round has closed
         run: node tests/harness/scenario-timesup.mjs
+
+      # The host submits in the last second and the server answers after the
+      # round has closed. Reported 2026-11-05: the host was sent back to the
+      # question while the room sat on the reveal, every re-Submit looped, and
+      # nobody could advance.
+      - name: Late submit — a refused answer never strands the host on a closed round
+        run: node tests/harness/scenario-latesubmit.mjs
+
+      # What a player typed must survive a send that arrives after the deadline.
+      # Reported 2026-11-05 as a friend's typed answer reading "No answer".
+      - name: Draft — a typed answer is kept when the last send is too late
+        run: node tests/harness/scenario-draft.mjs
 
       # Measures every screen at both phone widths. The robots sign in as
       # nobody, so they cannot see a layout that only breaks for an account
@@ -181,3 +224,59 @@ jobs:
       # colour it is, and running the cross-product triples the time for nothing.
       - name: Layout under stress — long names and titles
         run: node scripts/layout-sweep.mjs --stress --themes=light
+
+
+  # THE STRESS PLAYTEST'S CHECKS (2026-11-06, docs/STRESS-PLAN.md). A third job
+  # rather than more steps on the other two: both are already 20-30 minutes, and
+  # this note's own advice is to split before a job nears its limit.
+  playtest-stress:
+    runs-on: ubuntu-24.04   # pinned: see the note on the first job
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npx playwright install --with-deps chromium
+
+      # The host presses Next on a 1500ms link and a room re-read lands while it
+      # is still being written. The re-sync believed the older room: the host
+      # went back to the scoreboard and the game froze for good.
+      - name: Stale re-sync — a slow host's own Next is not undone by an old read
+        run: node tests/harness/scenario-staleresync.mjs
+
+      # Somebody presses Submit in the last second of every round on a slow
+      # server: nobody stranded, drafts carry the text and the bet, and every
+      # phone's bet buttons stay the bets the server still holds.
+      - name: Last second — late answers every round, bets stay in step
+        run: node tests/harness/scenario-lastsecond.mjs
+
+      # The HOST puts the phone away for 40s, comes back slow; a deputy has
+      # moved the room on meanwhile. The held round timer must not close the
+      # newer round.
+      - name: Pocket — the host comes back and must not end the next round
+        run: node tests/harness/scenario-background.mjs --who=Alice --secs=40 --return-lag=1500
+
+      # A PLAYER puts the phone away and comes back slow: what they typed counts,
+      # they can answer the round they are back for, and no bet is spent twice.
+      - name: Pocket — a player comes back, every bet spent once
+        run: node tests/harness/scenario-background.mjs --who=Bob --secs=30 --return-lag=1500
+
+      # A player and the host reload at every phase.
+      - name: Refresh — at every phase, the phone lands where the room is
+        run: node tests/harness/scenario-refresh.mjs
+
+      # The host's phone dies mid-question; the others finish the game.
+      - name: Host leaves — the others finish without them
+        run: node tests/harness/scenario-hostleaves.mjs --phase=question
+
+      # The final question on a phone with a 6s link, revealed early by the
+      # host: the question list comes back after the reveal, and the phone must
+      # not go back to the final question — and its reveal must name the
+      # question the room actually asked.
+      - name: Final question, slow phone — a late list fetch does not go back
+        run: node tests/harness/scenario-finalslow.mjs

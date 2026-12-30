@@ -36,6 +36,11 @@ const _noop = () => {};
 globalThis.window ??= { addEventListener: _noop, removeEventListener: _noop };
 globalThis.document ??= { body: { classList: { remove: _noop }, style: {} }, addEventListener: _noop };
 const { fuzzyMatch } = await import('../../js/utils.js');
+// The game key a clap is filed under is `countdown_started_at::text` — the
+// POSTGRES text form, which is not the ISO string the client holds. Modelled
+// rather than assumed equal: assuming it is exactly how a live fault (every
+// claps read empty) passed every robot run.
+const { clapGameKey } = await import('../../js/game/clap-logic.js');
 
 let nextId = 1;
 const uuid = () => `00000000-0000-4000-8000-${String(nextId++).padStart(12, '0')}`;
@@ -105,7 +110,9 @@ export class FakeStore {
     // through _execute — the same way definer rights are modelled everywhere
     // else in this file, structurally rather than by a flag.
     this._columnGrants = new Map([
-      ['players', new Set(['last_seen_at', 'disconnected_at', 'is_ready'])],
+      ['players', new Set(['last_seen_at', 'disconnected_at', 'is_ready',
+        'draft_move',   // migration 082
+      ])],
       ['rooms', new Set([
         'question_ids', 'used_question_ids',
         'question_started_at', 'countdown_started_at',
@@ -113,6 +120,7 @@ export class FakeStore {
         'category', 'subcategory', 'who_can_join',
         'questions_per_game', 'question_timer', 'auto_proceed',
         'chaos',   // migration 075
+        'draft_pick',   // migration 082
       ])],
     ]);
     this._shutDoors = new Map([
@@ -269,7 +277,7 @@ export class FakeStore {
     const idx = rooms.findIndex(r => String(r.id) === String(roomId));
     if (idx === -1) return false;
 
-    for (const child of ['answers', 'players', 'chat_messages']) {
+    for (const child of ['answers', 'players', 'chat_messages', 'answer_drafts']) {
       const rows = this.table(child);
       for (let i = rows.length - 1; i >= 0; i--) {
         if (String(rows[i].room_id) !== String(roomId)) continue;
@@ -814,6 +822,20 @@ export class FakeStore {
 
       if (action === 'update') {
         const targets = this._applyFilters(rows, filters);
+        // A CHECK constraint guards an UPDATE as well as an INSERT, and the
+        // whole statement fails on the first row that would break it. Until
+        // 2026-11-15 only inserts were checked here, so no scenario could make
+        // an update fail with an error (as opposed to matching nothing).
+        const updateChecks = this._checks.get(table) || [];
+        for (const row of targets) {
+          const failed = updateChecks.find(c => !c.predicate({ ...row, ...payload }));
+          if (failed) {
+            return { data: null, error: {
+              code: '23514',
+              message: `new row for relation "${table}" violates check constraint "${failed.name}"`,
+            } };
+          }
+        }
         const updated = [];
         for (const row of targets) {
           const before = { ...row };
@@ -1061,6 +1083,22 @@ export class FakeStore {
       return null;
     }
 
+    // Migration 078: askable questions per (category, subcategory).
+    if (name === 'get_topic_sizes') {
+      const counts = new Map();
+      for (const q of this.table('questions')) {
+        if ((q.format || 'open') !== 'open') continue;
+        for (const cat of (q.categories || [])) {
+          const key = `${cat}|${q.subcategory ?? ''}`;
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+      }
+      return [...counts].map(([key, n]) => {
+        const [category, sub] = key.split('|');
+        return { category, subcategory: sub || null, n };
+      });
+    }
+
     // Counts rounds, not records — see record_game_play above.
     if (name === 'get_category_play_counts') {
       const byCat = new Map();
@@ -1234,7 +1272,7 @@ export class FakeStore {
       if (!p_room_id || !p_voter_player_id || !p_answer_id) return 'bad_request';
 
       const room = this.table('rooms').find(r => String(r.id) === String(p_room_id));
-      const gameKey = room?.countdown_started_at ? String(room.countdown_started_at) : null;
+      const gameKey = clapGameKey(room?.countdown_started_at);
       if (!gameKey) return 'no_game';
 
       const voter = this.table('players').find(p =>
@@ -1294,7 +1332,7 @@ export class FakeStore {
       const roomId = args?.p_room_id;
       if (!roomId) return 0;
       const room = this.table('rooms').find(r => String(r.id) === String(roomId));
-      const gameKey = room?.countdown_started_at ? String(room.countdown_started_at) : null;
+      const gameKey = clapGameKey(room?.countdown_started_at);
       if (!gameKey) return 0;
 
       // The denominator is counted PER ROUND — people who could have clapped
@@ -1941,7 +1979,7 @@ export class FakeStore {
 
       if (room.game_phase === 'question' || room.game_phase === 'final_question') {
         const deadline = new Date(room.question_started_at).getTime()
-          + ((room.question_timer ?? 30) * 1000) + 8000;
+          + (roundSeconds(room) * 1000) + 8000;
         if (Date.now() < deadline) return 'not due';
         // Close everybody out BEFORE the phase moves, exactly as the SQL does —
         // otherwise a client reaches the reveal and renders "No answer" for
@@ -1965,6 +2003,28 @@ export class FakeStore {
     // takes. An unimplemented RPC answers null with no error, which the client
     // correctly falls back from, so without this every robot would keep
     // testing the old client-side route and the new one would ship unplayed.
+    // ---- migration 081: a typed answer kept as a draft -----------------------
+    // Refuses what op_submit_answer refuses; the fill below reads it.
+    if (name === 'op_save_draft') {
+      const room = this.table('rooms').find(r => String(r.id) === String(args?.p_room_id));
+      if (!room) return 'no such room';
+      if (!this.table('players').some(p => String(p.id) === String(args.p_player_id) && String(p.room_id) === String(room.id))) return 'not in this room';
+      const qnum = Number(args.p_question_number);
+      if (qnum !== room.current_question) return 'not the current question';
+      if (room.game_phase !== 'question' && room.game_phase !== 'final_question') return 'round is over';
+      if (room.question_started_at
+          && Date.now() > new Date(room.question_started_at).getTime() + (roundSeconds(room) + 3) * 1000) return 'time is up';
+      const drafts = this.table('answer_drafts');
+      const key = d => String(d.room_id) === String(room.id) && String(d.player_id) === String(args.p_player_id) && d.question_number === qnum;
+      const row = { room_id: room.id, player_id: args.p_player_id, question_number: qnum,
+        question_id: (room.question_ids || [])[qnum] ?? null,
+        answer_text: String(args.p_answer ?? '').slice(0, 500), wager: args.p_wager ?? null,
+        updated_at: new Date().toISOString() };
+      const i = drafts.findIndex(key);
+      if (i >= 0) drafts[i] = row; else drafts.push(row);
+      return 'saved';
+    }
+
     if (name === 'op_submit_answer' || name === 'op_fill_blank_answers') {
       const room = this.table('rooms').find(r => String(r.id) === String(args?.p_room_id));
       if (!room) {
@@ -2005,8 +2065,29 @@ export class FakeStore {
 
       if (name === 'op_fill_blank_answers') {
         let written = 0;
+        const question = this.table('questions').find(q => String(q.id) === String(qid));
+        const startedMs = room.question_started_at ? new Date(room.question_started_at).getTime() : null;
+        // Migration 081: the draft for THIS question, saved during THIS round.
+        const draftFor = (playerId) => {
+          const d = this.table('answer_drafts').find(d => String(d.room_id) === String(room.id)
+            && String(d.player_id) === String(playerId) && d.question_number === qnum
+            && String(d.question_id ?? '') === String(qid ?? '')
+            && (startedMs == null || new Date(d.updated_at).getTime() >= startedMs - 10000));
+          return d && String(d.answer_text || '').trim() ? d : null;
+        };
+        const draftWager = (d, playerId, rows) => {
+          let w = d.wager;
+          const spent = rows.some(a => String(a.room_id) === String(room.id)
+            && String(a.player_id) === String(playerId) && a.question_number < total
+            && a.question_number !== qnum && a.wager === w
+            && String(a.submitted_answer || '').trim() !== '__WAGER_LOCKED__');
+          if (w == null || w < 1 || w > total || spent) w = nextWager(playerId);
+          return w;
+        };
+        const judge = (text) => !!(question && fuzzyMatch(text, question.correct_answer, question.acceptable_answers || []));
         for (const p of this.table('players').filter(p => String(p.room_id) === String(room.id))) {
           const rows = this.table('answers');
+          const draft = draftFor(p.id);
           const existing = rows.find(a => String(a.room_id) === String(room.id)
             && String(a.player_id) === String(p.id) && a.question_number === qnum);
           if (existing) {
@@ -2051,17 +2132,32 @@ export class FakeStore {
             // the player chose. This fake was zeroing it, which made the
             // harness harsher than the live database: less dangerous than the
             // other direction, and still wrong.
-            if (existing.wager == null) existing.wager = isFinal ? 0 : nextWager(p.id);
-            existing.is_correct = false;
-            existing.auto_correct = false;
-            existing.score_earned = 0;
+            if (existing.wager == null) existing.wager = isFinal ? 0 : (draft ? draftWager(draft, p.id, rows) : nextWager(p.id));
+            const right = draft ? judge(draft.answer_text) : false;
+            if (draft) existing.submitted_answer = draft.answer_text;
+            existing.is_correct = right;
+            existing.auto_correct = right;
+            // A blank under a locked final bet LOSES it (migration 079, owner
+            // 2026-11-02). Every other blank costs nothing. A draft (081) is
+            // scored like an answer: right earns the bet.
+            existing.score_earned = right ? (existing.wager || 0)
+              : (isFinal && isPlaceholder) ? -(existing.wager || 0) : 0;
             this._broadcast('UPDATE', 'answers', { ...existing }, before);
           } else {
+            const wager = isFinal ? 0 : (draft ? draftWager(draft, p.id, rows) : nextWager(p.id));
+            const right = draft ? judge(draft.answer_text) : false;
             const row = {
               id: newId('answers'), room_id: room.id, player_id: p.id,
-              question_number: qnum, question_id: qid,
-              wager: isFinal ? 0 : nextWager(p.id),
-              submitted_answer: '', is_correct: false, auto_correct: false, score_earned: 0,
+              question_number: qnum, question_id: qid, wager,
+              submitted_answer: draft ? draft.answer_text : '',
+              is_correct: right, auto_correct: right,
+              score_earned: right ? wager : (isFinal ? -wager : 0),
+              // The live column's default (068). Without it a game whose rows
+              // all came from these functions looked to the client as if the
+              // column did not exist, and buildDisqualifiedSet fell back to
+              // guessing "everybody wrong = thrown out" (stress playtest,
+              // 2026-11-06: the Edit Scores sheet lost its toggles).
+              disqualified: false,
             };
             rows.push(row);
             this._broadcast('INSERT', 'answers', { ...row }, null);
@@ -2086,7 +2182,7 @@ export class FakeStore {
       // rejection here still ends with the answer stored, as it does live.
       if (room.question_started_at) {
         const deadline = new Date(room.question_started_at).getTime()
-          + ((room.question_timer ?? 30) + 3) * 1000;
+          + (roundSeconds(room) + 3) * 1000;
         if (Date.now() > deadline) {
           return [{ is_correct: false, score_earned: 0, wager: null, question_id: null, rejected: 'time is up' }];
         }
@@ -2132,6 +2228,7 @@ export class FakeStore {
           question_number: qnum, question_id: qid, wager: chosen,
           submitted_answer: text, is_correct: verdict, auto_correct: verdict,
           score_earned: earned,
+          disqualified: false,   // the live column's default — see op_fill_blank_answers above
         };
         rows.push(row);
         this._broadcast('INSERT', 'answers', { ...row }, null);
@@ -2334,3 +2431,7 @@ export class FakeStore {
     return null;
   }
 }
+
+// op_round_seconds (migration 080): the final question runs 15s longer.
+const roundSeconds = room => (room.question_timer ?? 30)
+  + (room.game_phase === 'final_question' ? 15 : 0);

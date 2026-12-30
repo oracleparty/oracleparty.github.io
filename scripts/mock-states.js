@@ -416,6 +416,8 @@ export const STATES = {
       document.getElementById('lobby-category-icon').textContent = '⏳';
       document.getElementById('lobby-category').textContent = 'History';
       document.getElementById('lobby-code').textContent = 'ABCD';
+      // Mirrors updateSettingsLine() in js/lobby.js.
+      document.getElementById('lobby-settings-line').innerHTML = '<span>10 Qs</span><span>30s</span>';
       const sb = document.getElementById('btn-settings');
       if (sb) sb.classList.remove('hidden');
 
@@ -451,7 +453,7 @@ export const STATES = {
         // Line 2 is the title and nothing else. NOBODY IS BLANK — a guest has
         // no profile and therefore no title, and reads "Guest".
         const sub = p.isBot ? '' :
-          '<span class="player-title">' + (p.title || 'Guest') + '</span>';
+          '<span class="player-title">' + (p.titleHtml || p.title || 'Guest') + '</span>';
         // The host sees action buttons on everyone but themselves — and on a
         // bot, only the remove button. Host and co-host are for humans.
         // ONE CO-HOST: the OFFER (☆) is hidden while the room has one, and only
@@ -487,7 +489,9 @@ export const STATES = {
       // cannot produce: a signed-in player who has built a title, a signed-in
       // player who has not (and therefore reads "Novice"), and a guest (who has
       // no profile at all, and reads "Guest"). All three widths in one list.
-      const host = { ...P[0], isHost: true, title: 'Keeper of Secrets' };
+      const host = { ...P[0], isHost: true, title: 'Keeper of Secrets',
+        // Coloured words, as titleWordsHtml draws them, so the sweep measures them.
+        titleHtml: '<span class="title-word" data-rarity="rare">Mighty</span> <span class="title-word" data-rarity="epic">Multicellular</span> <span class="title-word" data-rarity="legendary">Guru</span>' };
       const cohost = { ...P[1], isCohost: true, title: 'Novice' };
       document.getElementById('host-list').innerHTML =
         row(host, { roleBadge: true, roomHasCohost: true })
@@ -586,9 +590,8 @@ export const STATES = {
       // the same thing that made a first version of this mock render a lobby
       // with no sheet on it at all.
       modal.style.display = '';
-      document.getElementById('removed-title').textContent = "You're no longer in this room";
-      document.getElementById('removed-body').textContent =
-        'You were removed from the lobby. You can ask to come back in, or leave.';
+      document.getElementById('removed-title').textContent = 'Removed by the host';
+      document.getElementById('removed-body').textContent = '';
       modal.classList.add('active');
     },
   },
@@ -604,9 +607,8 @@ export const STATES = {
       const modal = document.getElementById('removed-modal');
       if (!modal) return;
       modal.style.display = '';
-      document.getElementById('removed-title').textContent = 'You were removed from this room';
-      document.getElementById('removed-body').textContent =
-        'The host kicked you out, so you cannot rejoin this room.';
+      document.getElementById('removed-title').textContent = 'Kicked by the host';
+      document.getElementById('removed-body').textContent = '';
       document.getElementById('removed-rejoin').classList.add('hidden');
       modal.classList.add('active');
     },
@@ -735,6 +737,274 @@ export const STATES = {
   // ==========================================
   // GAME.HTML — Question
   // ==========================================
+  // The create-room settings for a Draft room: the Spin row is shown.
+  'host-settings-spin': {
+    page: 'host',
+    screen: 'settings-screen',
+    inherits: 'host-settings',
+    inject: () => {
+      document.querySelector('.selected-category__icon').textContent = '🗳️';
+      document.querySelector('.selected-category__name').textContent = 'Draft';
+      document.querySelector('.selected-category__count').textContent = '';
+      document.querySelectorAll('[data-spin-setting]').forEach(el => el.classList.remove('hidden'));
+    },
+  },
+
+  // Lobby: the host's category sheet, with Draft and Random above the list.
+  // Mirrors openLobbyCategorySheet() + showLobbySpinEntries() in js/lobby.js.
+  'lobby-category-sheet': {
+    page: 'lobby',
+    screen: 'lobby-screen',
+    inherits: 'lobby-waiting',
+    inject: () => {
+      const rows = [['⏳', 'History', 1], ['⚗️', 'Science', 1], ['🌿', 'Nature', 1], ['📜', 'Arts & Literature', 1],
+        ['🏛️', 'Culture & Society', 1], ['🎬', 'Pop Culture', 1], ['🌍', 'World Geography', 1], ['💻', 'Technology', 1],
+        ['⚽', 'Sports', 1], ['🍕', 'Food', 1], ['🧩', 'Logic', 1], ['🃏', 'Wild Card', 1]];
+      document.getElementById('category-sheet-list').innerHTML = rows.map(([icon, label, drill]) => `
+        <div class="category-sheet-row">
+          <span class="category-sheet-row__icon">${icon}</span>
+          <span class="category-sheet-row__label">${label}</span>
+          ${drill ? '<span class="category-sheet-row__chevron">›</span>' : ''}
+        </div>`).join('');
+      document.getElementById('lobby-spin-entries').classList.remove('hidden');
+      document.querySelector('#lobby-spin-entries [data-spin-kind="draft"]').classList.add('draft-entry--selected');
+      document.getElementById('category-sheet').classList.add('active');
+    },
+  },
+
+  // Lobby settings in a Draft room: the Spin switch under the category row.
+  'lobby-settings-spin': {
+    page: 'lobby',
+    screen: 'lobby-screen',
+    inherits: 'lobby-settings',
+    inject: () => {
+      document.querySelector('#settings-category-grid .category-sheet-row__icon').textContent = '🗳️';
+      document.querySelector('#settings-category-grid .category-sheet-row__label').textContent = 'Draft';
+      document.querySelectorAll('#settings-modal [data-spin-setting]').forEach(el => el.classList.remove('hidden'));
+    },
+  },
+
+  // Host side: Draft and Random above the category grid. The JS un-hides them
+  // once the database can save a move and a spin (082).
+  'category-grid-draft': {
+    page: 'host',
+    screen: 'category-screen',
+    inherits: 'category-grid',
+    inject: () => {
+      document.getElementById('spin-entries')?.classList.remove('hidden');
+    },
+  },
+
+  // Category draft, lobby: everyone's moves as chips and this player's own.
+  // Markup mirrors renderDraft() in js/lobby.js — change both together.
+  'lobby-draft': {
+    page: 'lobby',
+    screen: 'lobby-screen',
+    inherits: 'lobby-waiting',
+    inject: () => {
+      const face = (n, hue) => `<div class="avatar avatar--guest draft-face" style="background:hsl(${hue},45%,45%);">${n}</div>`;
+      const chip = (kind, emoji, title, faces, state) => `<span class="draft-chip draft-chip--${kind}" title="${title}">
+        <span class="draft-chip__emoji" aria-hidden="true">${emoji}</span>
+        <span class="draft-chip__faces">${faces}</span>
+        <span class="draft-chip__state">${state}</span></span>`;
+      document.getElementById('lobby-category-icon').textContent = '🗳️';
+      document.getElementById('lobby-category').textContent = 'Draft';
+      document.getElementById('draft-bar').classList.remove('hidden');
+      document.getElementById('draft-chips').innerHTML =
+        chip('ban', '⏳', 'History', face('D', 280), 'out') +
+        chip('want', '⚗️', 'Science', face('A', 10) + face('Q', 150), '×2') +
+        chip('even', '⚽', 'Sports', face('B', 210) + face('C', 130), 'even');
+      const btn = document.getElementById('btn-draft-move');
+      btn.textContent = '👍 ⚗️ Science';
+      btn.classList.add('draft-bar__btn--made');
+    },
+  },
+
+  // A Random lobby with vetoes: chips are vetoes only, and the button says Veto.
+  'lobby-random-veto': {
+    page: 'lobby',
+    screen: 'lobby-screen',
+    inherits: 'lobby-waiting',
+    inject: () => {
+      const face = (n, hue) => `<div class="avatar avatar--guest draft-face" style="background:hsl(${hue},45%,45%);">${n}</div>`;
+      const chip = (emoji, title, faces) => `<span class="draft-chip draft-chip--ban" title="${title}">
+        <span class="draft-chip__emoji" aria-hidden="true">${emoji}</span>
+        <span class="draft-chip__faces">${faces}</span>
+        <span class="draft-chip__state">out</span></span>`;
+      document.getElementById('lobby-category-icon').textContent = '🎰';
+      document.getElementById('lobby-category').textContent = 'Random';
+      document.getElementById('lobby-settings-line').innerHTML = '<span>10 Qs</span><span>30s</span><span>Every question</span>';
+      const bar = document.getElementById('draft-bar');
+      bar.classList.remove('hidden');
+      bar.querySelector('.draft-bar__title').innerHTML = '<span aria-hidden="true">🎰</span> Random';
+      document.getElementById('draft-chips').innerHTML = chip('⏳', 'History', face('D', 280)) + chip('⚽', 'Sports', face('B', 210) + face('C', 130));
+      document.getElementById('btn-draft-move').textContent = 'Veto';
+    },
+  },
+  // Its sheet: Veto only; with nine vetoed, the last two cannot be chosen.
+  'lobby-random-veto-sheet': {
+    page: 'lobby',
+    screen: 'lobby-screen',
+    inherits: 'lobby-random-veto',
+    inject: () => {
+      const face = (n, hue) => `<div class="avatar avatar--guest draft-face" style="background:hsl(${hue},45%,45%);">${n}</div>`;
+      const tiles = [
+        ['history', '⏳', 'History', 'ban', face('D', 280)], ['science', '⚗️', 'Science', 'ban', face('E', 20)],
+        ['nature', '🌿', 'Nature', 'ban', face('F', 60)], ['arts-literature', '📜', 'Arts & Lit', 'ban', face('G', 100)],
+        ['culture-society', '🏛️', 'Culture', 'ban', face('H', 140)], ['pop-culture', '🎬', 'Pop Culture', 'ban', face('I', 180)],
+        ['world-geography', '🌍', 'Geography', 'ban', face('J', 220)], ['technology', '💻', 'Tech', 'ban', face('K', 260)],
+        ['sports', '⚽', 'Sports', 'ban', face('B', 210)], ['food', '🍕', 'Food', 'locked'], ['logic', '🧩', 'Logic', 'locked'],
+      ];
+      document.querySelector('#draft-sheet .bottom-sheet__title').textContent = 'Random';
+      document.getElementById('draft-tiles').innerHTML = tiles.map(([key, emoji, label, status, faces]) =>
+        `<button type="button" class="draft-tile draft-tile--${status}" data-draft-category="${key}"${status === 'locked' ? ' disabled' : ''}>
+          <span class="draft-tile__emoji" aria-hidden="true">${emoji}</span>
+          <span class="draft-tile__label">${label}</span>
+          <span class="draft-tile__faces">${faces || ''}</span></button>`).join('');
+      document.getElementById('draft-actions').innerHTML = '';
+      document.getElementById('draft-sheet').classList.add('active');
+    },
+  },
+  'lobby-random-veto-pick': {
+    page: 'lobby',
+    screen: 'lobby-screen',
+    inherits: 'lobby-random-veto',
+    inject: () => {
+      const face = (n, hue) => `<div class="avatar avatar--guest draft-face" style="background:hsl(${hue},45%,45%);">${n}</div>`;
+      const tiles = [
+        ['history', '⏳', 'History', 'ban', face('D', 280)], ['science', '⚗️', 'Science'], ['nature', '🌿', 'Nature'],
+        ['arts-literature', '📜', 'Arts & Lit'], ['culture-society', '🏛️', 'Culture'], ['pop-culture', '🎬', 'Pop Culture'],
+        ['world-geography', '🌍', 'Geography'], ['technology', '💻', 'Tech', 'selected'],
+        ['sports', '⚽', 'Sports', 'ban', face('B', 210) + face('C', 130)], ['food', '🍕', 'Food'], ['logic', '🧩', 'Logic'],
+      ];
+      document.querySelector('#draft-sheet .bottom-sheet__title').textContent = 'Random';
+      document.getElementById('draft-tiles').innerHTML = tiles.map(([key, emoji, label, status, faces]) =>
+        `<button type="button" class="draft-tile${status ? ' draft-tile--' + status : ''}" data-draft-category="${key}">
+          <span class="draft-tile__emoji" aria-hidden="true">${emoji}</span>
+          <span class="draft-tile__label">${label}</span>
+          <span class="draft-tile__faces">${faces || ''}</span></button>`).join('');
+      document.getElementById('draft-actions').innerHTML =
+        '<button type="button" class="draft-act draft-act--ban" data-draft-kind="ban">🚫 Veto Tech</button>';
+      document.getElementById('draft-sheet').classList.add('active');
+    },
+  },
+
+  // The same lobby before anybody has moved: the empty line and the gold button.
+  'lobby-draft-empty': {
+    page: 'lobby',
+    screen: 'lobby-screen',
+    inherits: 'lobby-waiting',
+    inject: () => {
+      document.getElementById('lobby-category-icon').textContent = '🗳️';
+      document.getElementById('lobby-category').textContent = 'Draft';
+      document.getElementById('draft-bar').classList.remove('hidden');
+      document.getElementById('draft-chips').classList.add('hidden');
+    },
+  },
+
+  // The move sheet, with a category chosen. Mirrors renderDraftSheet().
+  'lobby-draft-sheet': {
+    page: 'lobby',
+    screen: 'lobby-screen',
+    inherits: 'lobby-draft',
+    inject: () => {
+      const face = (n, hue) => `<div class="avatar avatar--guest draft-face" style="background:hsl(${hue},45%,45%);">${n}</div>`;
+      const tiles = [
+        ['history', '⏳', 'History', 'ban', face('D', 280)], ['science', '⚗️', 'Science', 'want', face('A', 10) + face('Q', 150)],
+        ['nature', '🌿', 'Nature'], ['arts-literature', '📜', 'Arts & Lit'], ['culture-society', '🏛️', 'Culture'],
+        ['pop-culture', '🎬', 'Pop Culture'], ['world-geography', '🌍', 'Geography'], ['technology', '💻', 'Tech'],
+        ['sports', '⚽', 'Sports', 'even', face('B', 210) + face('C', 130)], ['food', '🍕', 'Food', null, '', true], ['logic', '🧩', 'Logic'],
+      ];
+      document.getElementById('draft-tiles').innerHTML = tiles.map(([key, emoji, label, status, faces, selected]) =>
+        `<button type="button" class="draft-tile${status ? ' draft-tile--' + status : ''}${selected ? ' draft-tile--selected' : ''}" data-draft-category="${key}">
+          <span class="draft-tile__emoji" aria-hidden="true">${emoji}</span>
+          <span class="draft-tile__label">${label}</span>
+          <span class="draft-tile__faces">${faces || ''}</span></button>`).join('');
+      document.getElementById('draft-actions').innerHTML = `
+        <button type="button" class="draft-act draft-act--want" data-draft-kind="want">👍 Want Food</button>
+        <button type="button" class="draft-act draft-act--ban" data-draft-kind="ban">🚫 Veto Food</button>
+        <button type="button" class="draft-act draft-act--clear" data-draft-kind="clear">Clear</button>`;
+      document.getElementById('draft-sheet').classList.add('active');
+    },
+  },
+
+  // The category wheel in front of the countdown, mid-spin and landed.
+  // Markup mirrors spinTilesHtml() in js/game/category-spin.js.
+  'category-spin': {
+    page: 'game',
+    screen: 'countdown-screen',
+    inject: () => {
+      const tiles = [
+        // History and Sports were banned: only subjects in play are drawn.
+        ['science', '⚗️', 'Science', 'want', 2], ['nature', '🌿', 'Nature'],
+        ['arts-literature', '📜', 'Arts & Lit'], ['culture-society', '🏛️', 'Culture'], ['pop-culture', '🎬', 'Pop Culture', 'lit'],
+        ['world-geography', '🌍', 'Geography'], ['technology', '💻', 'Tech'],
+        ['food', '🍕', 'Food', 'want', 1], ['logic', '🧩', 'Logic'],
+      ];
+      const overlay = document.getElementById('category-spin-overlay');
+      overlay.querySelector('.category-spin__tiles').innerHTML = tiles.map(([key, emoji, label, status, blocks]) =>
+        `<div class="draft-tile${status === 'ban' ? ' draft-tile--ban' : ''}${status === 'want' ? ' draft-tile--want' : ''}${status === 'lit' ? ' draft-tile--lit' : ''}" data-spin-category="${key}">
+          <span class="draft-tile__emoji" aria-hidden="true">${emoji}</span>
+          <span class="draft-tile__label">${label}</span>
+          <span class="draft-tile__pips">${'<i></i>'.repeat(blocks || 0)}</span></div>`).join('');
+      overlay.classList.remove('hidden');
+    },
+  },
+  'category-spin-landed': {
+    page: 'game',
+    screen: 'countdown-screen',
+    inherits: 'category-spin',
+    inject: () => {
+      const overlay = document.getElementById('category-spin-overlay');
+      overlay.querySelectorAll('.draft-tile--lit').forEach(t => t.classList.remove('draft-tile--lit'));
+      overlay.querySelector('[data-spin-category="science"]').classList.add('draft-tile--won');
+      overlay.classList.add('category-spin--landed');
+      overlay.querySelector('.category-spin__final').textContent = '⚗️ Science';
+    },
+  },
+
+  // Random with vetoes leaving five subjects: the short last row is centred.
+  'category-spin-few': {
+    page: 'game',
+    screen: 'countdown-screen',
+    inject: () => {
+      const tiles = [['science', '⚗️', 'Science'], ['nature', '🌿', 'Nature'], ['pop-culture', '🎬', 'Pop Culture', 'lit'],
+        ['food', '🍕', 'Food'], ['logic', '🧩', 'Logic']];
+      const overlay = document.getElementById('category-spin-overlay');
+      overlay.querySelector('.category-spin__tiles').innerHTML = tiles.map(([key, emoji, label, status]) =>
+        `<div class="draft-tile${status === 'lit' ? ' draft-tile--lit' : ''}" data-spin-category="${key}">
+          <span class="draft-tile__emoji" aria-hidden="true">${emoji}</span>
+          <span class="draft-tile__label">${label}</span>
+          <span class="draft-tile__pips"></span></div>`).join('');
+      overlay.classList.remove('hidden');
+    },
+  },
+
+  // "Spin: Every question": the subject card before a question's clock, rolling
+  // and landed. Mirrors playSubjectCard() in js/game/category-spin.js.
+  'subject-card': {
+    page: 'game',
+    screen: 'question-screen',
+    inject: () => {
+      const card = document.getElementById('subject-card');
+      card.querySelector('.subject-card__kicker').textContent = 'Question 3';
+      card.querySelector('.subject-card__emoji').textContent = '🌍';
+      card.querySelector('.subject-card__label').textContent = 'World Geography';
+      card.classList.remove('hidden');
+    },
+  },
+  'subject-card-landed': {
+    page: 'game',
+    screen: 'question-screen',
+    inherits: 'subject-card',
+    inject: () => {
+      const card = document.getElementById('subject-card');
+      card.querySelector('.subject-card__emoji').textContent = '⚗️';
+      card.querySelector('.subject-card__label').textContent = 'Science';
+      card.classList.add('subject-card--landed');
+    },
+  },
+
   'question-fresh': {
     page: 'game',
     screen: 'question-screen',
@@ -1166,10 +1436,7 @@ export const STATES = {
               <div class="profile-card__name">Practice Bot</div>
             </div>
             <div class="profile-card__radar radar" id="mock-bot-radar"></div>
-            <p class="profile-card__guest-hint">
-              Practice bot &middot; gets about 50% right, across every subject.
-              Nothing it plays is recorded.
-            </p>
+            <p class="profile-card__guest-hint">Practice bot</p>
             <div class="profile-card__roles">
               <button class="role-btn role-btn--danger"><span class="role-btn__icon">\u2715</span><span class="role-btn__label">Remove</span></button>
             </div>
@@ -1314,7 +1581,16 @@ export const STATES = {
       // score, and the locked wager or "Waiting...". This mock had drifted to a
       // name with no title, which is why nothing saw a long title cut off
       // (reported 2026-10-27: "Phantom World Apprenti…").
-      const TITLES = ['Phantom World Apprentice', 'Legendary Chrono Scholar', 'Novice', 'Guest', 'Epic Science Oracle', 'Guest'];
+      // Every rarity appears, so the sweep measures each colour on all three
+      // themes — the same markup titleWordsHtml builds (owner, 2026-10-30:
+      // every word in its own rarity colour, everywhere a title appears).
+      const tw = (...ws) => ws.map(([w, r]) => '<span class="title-word" data-rarity="' + r + '">' + w + '</span>').join(' ');
+      const TITLES = [
+        tw(['Phantom', 'legendary'], ['World', 'common'], ['Caveman', 'common']),
+        tw(['Relentless', 'rare'], ['Organelle', 'uncommon'], ['Hermit', 'uncommon']),
+        'Novice', 'Guest',
+        tw(['Lucky', 'legendary'], ['Periodic', 'epic'], ['Oracle', 'mythic']),
+        'Guest'];
       const WAGERS = [20, 10, 0];
       document.getElementById('fw-player-list').innerHTML = P.map((p, i) => {
         const locked = i < 3;
@@ -1547,16 +1823,16 @@ export const STATES = {
             <button type="button" class="btn btn-secondary tw-subject__save">Save 2 words</button>
           </div>
           ${slot('common', 'History', '10 right in the whole subject', { code: true })}
-          ${slot('rare', 'Sovereign', 'a quarter of every topic, 100+ overall', { dirty: true })}
           ${slot('mythic', 'Everlasting', 'all 405', { status: 'Not saved \u2014 Permission denied \u2014 the word was not saved' })}
           <div class="tw-topic">
             <div class="tw-topic__head">
               <span class="tw-topic__name">Ancient &amp; Classical Civilisations</span>
               <span class="tw-topic__size">110</span>
             </div>
-            ${slot('uncommon', 'Chronicles', '28 right \u00b7 set at 22', { dirty: true })}
-            ${slot('epic', '', '83 right')}
-            ${slot('legendary', 'Antiquity', '110 right')}
+            ${slot('uncommon', 'Chronicles', '25 right \u00b7 \u00bc of topic, max 25, topics 60+', { dirty: true })}
+            ${slot('rare', 'Sovereign', '55 right \u00b7 \u00bd of topic, max 100, topics 70+', { dirty: true })}
+            ${slot('epic', '', '83 right \u00b7 \u00be of topic, max 250, topics 80+')}
+            ${slot('legendary', 'Antiquity', '110 right \u00b7 all of topic, topics 100+')}
           </div>
           <div class="tw-topic">
             <div class="tw-topic__head">
@@ -2037,12 +2313,16 @@ export const STATES = {
           ['locked', '——', 'legendary', '327 right in Modern'],
         ], '__TOGGLE__🏛️ History|5 / 7|open'],
         [null, null, 0, 0, [
-          ['earned', 'Science', 'rare', 'A quarter of every topic'],
+          ['earned', 'Science', 'common', '10 right in Science'],
         ], '__TOGGLE__🔬 Science|1 / 1|closed'],
         ['Standing', 'The rank you have reached, and one-off feats.', 1, 8, [
-          ['earned', 'Apprentice', 'common', 'Reach Apprentice in any subject'],
-          ['locked', '——', 'rare', 'Reach Scholar in any subject'],
-        ], 'Rank in your best subject'],
+          ['earned', 'Caveman', 'common', 'Get 10 questions right in any subject'],
+          ['locked', '——', 'uncommon', 'Get a quarter of any topic right (at most 25)'],
+        ], 'Rank'],
+        [null, null, 0, 0, [
+          ['earned', 'Alien', 'rare', 'Get 43 questions right in Space'],
+          ['locked', '——', 'rare', 'Get half of Human Body right'],
+        ], 'Topic nouns'],
         [null, null, 0, 0, [
           ['locked', '——', 'rare', 'Win 25 games'],
           ['locked', '——', 'rare', 'Report 10 bad questions'],
@@ -2193,14 +2473,14 @@ export const STATES = {
           </div>
         </div>`;
       const note = document.getElementById('lb-scope-note');
-      if (note) note.textContent = 'You and 3 friends. Questions you currently get right, counted once each.';
+      if (note) note.textContent = 'You and 3 friends';
       const list = document.getElementById('lb-list');
       if (list) {
         list.innerHTML = [
           row(1, 'Bartholomew', 'Relentless Oracle of Antiquity', '412', '486 met', false),
           row(2, 'Sam', 'Novice', '188', '240 met', true),
-          row(3, 'Wilhelmina-Rose', 'Seasoned Scholar of the Atomic Age', '96', '133 met', false),
-          row(4, 'Jo', 'Apprentice', '11', '19 met', false),
+          row(3, 'Wilhelmina-Rose', 'Seasoned Atomic Pilgrim', '96', '133 met', false),
+          row(4, 'Jo', 'Caveman', '11', '19 met', false),
         ].join('');
       }
     },
@@ -2243,14 +2523,14 @@ export const STATES = {
           </div>
         </div>`;
       const note = document.getElementById('lb-scope-note');
-      if (note) note.textContent = 'You and 3 friends. Claps other players gave your answers. Every category, all time.';
+      if (note) note.textContent = 'You and 3 friends';
       const list = document.getElementById('lb-list');
       if (list) {
         list.innerHTML = [
           row(1, 'Bartholomew', 'Relentless Oracle of Antiquity', '84', '22% of 388', false),
           row(2, 'Sam', 'Novice', '31', '19% of 164', true),
-          row(3, 'Wilhelmina-Rose', 'Seasoned Scholar of the Atomic Age', '12', '9% of 133', false),
-          row(4, 'Jo', 'Apprentice', '1', '6 available', false),
+          row(3, 'Wilhelmina-Rose', 'Seasoned Atomic Pilgrim', '12', '9% of 133', false),
+          row(4, 'Jo', 'Caveman', '1', '6 available', false),
         ].join('');
       }
     },
@@ -2264,7 +2544,7 @@ export const STATES = {
     inject: () => {
       document.querySelectorAll('.modal-overlay').forEach(m => m.style.display = 'none');
       const note = document.getElementById('lb-scope-note');
-      if (note) note.textContent = 'Just you so far \u2014 add friends to compare. Questions you currently get right, counted once each.';
+      if (note) note.textContent = 'Just you';
       const list = document.getElementById('lb-list');
       if (list) {
         list.innerHTML = '<p class="leaderboard-empty">Add friends to build a leaderboard. Tap a signed-in player in a lobby to send a request \u2014 they accept it from their own profile.</p>';
@@ -2305,13 +2585,13 @@ export const STATES = {
           </div>
         </div>`;
       const note = document.getElementById('lb-scope-note');
-      if (note) note.textContent = 'You and 3 friends. Share of the questions you have met that you currently get right. Needs 10+ met to appear.';
+      if (note) note.textContent = 'You and 3 friends · 10+ met to appear';
       const list = document.getElementById('lb-list');
       if (list) {
         list.innerHTML = [
           row(1, 'Bartholomew', 'Relentless Oracle of Antiquity', '94%', '233 of 248 known', false),
           row(2, 'Sam', 'Keeper of Secrets', '72%', '86 of 120 known', true),
-          row(3, 'Wilhelmina-Rose', 'Seasoned Scholar', '51%', '30 of 60 known', false),
+          row(3, 'Wilhelmina-Rose', 'Seasoned Pilgrim', '51%', '30 of 60 known', false),
         ].join('');
       }
     },
@@ -2406,7 +2686,7 @@ export const STATES = {
       const name = document.getElementById('profile-name');
       if (name) name.textContent = 'ArchaeologistAnna';
       const title = document.getElementById('profile-title');
-      if (title) title.textContent = 'Seasoned Scholar';
+      if (title) title.textContent = 'Seasoned Pilgrim';
 
       const statsEl = document.getElementById('profile-stats');
       if (statsEl) {
@@ -2431,7 +2711,7 @@ export const STATES = {
           `<div class="profile-stat"><div class="profile-stat__value">${v}</div><div class="profile-stat__label">${l}</div></div>`
         ).join('');
         const note = document.getElementById('profile-claps-note');
-        if (note) note.textContent = 'Out of 124 claps available to you.';
+        if (note) note.textContent = '124 available';
       }
 
       const masteryEl = document.getElementById('profile-mastery');
@@ -2484,7 +2764,7 @@ export const STATES = {
         ];
         mapEl.innerHTML = hexmap(HEX, 4, 'Mastery by category', true);
         const cap = document.getElementById('profile-map-caption');
-        if (cap) cap.textContent = '209 of 4,859 mastered · tap a cell to look inside';
+        if (cap) cap.textContent = '209 of 4,859 mastered';
       }
 
       // The radar, with a realistic mix: some strong, some weak, several never
@@ -2527,12 +2807,12 @@ export const STATES = {
         // Sorted strongest first, each carrying the rank line — mirrors the
         // real render. All four states of that line are represented, because
         // the longest of them is what decides whether the row still fits: a
-        // rank plus a target, the volume gate, the top rank, and none at all.
+        // rank plus a target, a rank at the top, and no rank yet.
         const rows = [
-          ['⏳', 'History', 81, 'Scholar · 12 more correct → Master'],
+          ['⏳', 'History', 81, 'Pilgrim · 112 more right → Guru'],
           ['🌍', 'World Geography', 74, 'Oracle · highest rank'],
-          ['⚗️', 'Science', 64, 'Apprentice · 17 more correct → Scholar'],
-          ['🎬', 'Pop Culture', 43, '14 more questions for a rank'],
+          ['⚗️', 'Science', 64, 'Hermit · 13 more right → Hippie'],
+          ['🎬', 'Pop Culture', 43, '6 more right → Caveman'],
         ];
         catsEl.innerHTML = rows.map(([icon, label, acc, rank], i) => `
           <div class="profile-category-group" data-category="c${i}">
@@ -2736,6 +3016,31 @@ export const STATES = {
         <button class="btn btn-secondary btn-block" style="margin-top: var(--space-xs);">Cancel</button>
       `;
       zone.appendChild(box);
+    },
+  },
+
+  // A guest's own profile: games counted, the rest locked, and two account
+  // buttons with no sales copy (owner, 2026-11-19). Mirrors the guest branch
+  // of renderProfile() in js/profile.js; change them together.
+  'profile-guest': {
+    page: 'profile',
+    screen: null,
+    inject: () => {
+      document.querySelectorAll('.modal-overlay').forEach(m => m.style.display = 'none');
+      const name = document.getElementById('profile-name'); if (name) name.textContent = 'QuizMasterMax';
+      const title = document.getElementById('profile-title'); if (title) title.textContent = 'Novice';
+      const stat = (v, l, locked) => `<div class="profile-stat${locked ? ' profile-stat--locked' : ''}"><div class="profile-stat__value">${v}</div><div class="profile-stat__label">${l}</div></div>`;
+      document.getElementById('profile-tab-content').innerHTML = `
+        <div class="profile-section">
+          <div class="profile-section__label">Stats</div>
+          <div class="profile-stats">${stat(4, 'Games')}${stat('\u2014', 'Wins', 1)}${stat('\u2014', 'Win Rate', 1)}${stat('\u2014', 'Accuracy', 1)}${stat('\u2014', 'Strongest', 1)}${stat('\u2014', 'Weakest', 1)}</div>
+        </div>
+        <div class="profile-section" style="padding-bottom: var(--space-2xl);">
+          <div class="guest-account-buttons">
+            <button class="btn btn-primary btn-block">Create Account</button>
+            <button class="btn btn-secondary btn-block" style="margin-top: var(--space-sm);">Sign In</button>
+          </div>
+        </div>`;
     },
   },
 

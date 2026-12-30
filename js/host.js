@@ -4,8 +4,9 @@
 // ============================================
 
 import { $, $$, transitionScreens, showToast, navigateWithFade } from './utils.js';
-import { fetchCategories, createRoom, addPlayer, fetchCategoryPlayCounts, fetchQuestionCount, fetchMasteryCounts, fetchAllOpenQuestionCount, fetchExclusiveWildCardCount, chaosAvailable } from './supabase.js';
-import { getDisplayName, ensureDisplayName, ensureAnonymousIdentity, initAuth, getCurrentUser, getAuthUserId } from './auth.js';
+import { fetchCategories, createRoom, addPlayer, fetchCategoryPlayCounts, fetchQuestionCount, fetchMasteryCounts, fetchAllOpenQuestionCount, fetchExclusiveWildCardCount, chaosAvailable, draftAvailable } from './supabase.js';
+import { DRAFT_KEY, RANDOM_KEY, spinKind, spinKey } from './draft-logic.js';
+import { getDisplayName, seatTitle, ensureDisplayName, ensureAnonymousIdentity, initAuth, getCurrentUser, getAuthUserId } from './auth.js';
 import { initThemeToggle } from './theme.js';
 import { logger } from './logger.js';
 import { CATEGORY_META, resolveCategoryLabel, resolveSubcategoryIcon, findSubcategoryNode } from './categories.js';
@@ -26,7 +27,8 @@ let settings = {
   questionsPerGame: 10,
   questionTimer: 30,
   autoProceed: 0,
-  chaos: 0
+  chaos: 0,
+  spinEvery: 0   // Draft and Random only: 0 = one spin a game, 1 = every question
 };
 
 // --- DOM refs ---
@@ -39,6 +41,63 @@ const hostError = $('#host-error');
 
 // --- Category cache (localStorage) ---
 const CACHE_KEY = 'op_categories';
+// The last play counts this phone saw. Shown at once on the next visit and
+// replaced when the server answers, so the line is never blank once a phone
+// has loaded it even once (owner, 2026-10-30: "it should never show blank").
+const PLAYS_CACHE_KEY = 'op_play_counts';
+// Retries for a failed play-count read. The live database has been measured
+// slow during real games (2026-10-29); one failed read used to leave the line
+// empty for the whole visit.
+const PLAYS_RETRY_MS = [2000, 5000, 10000, 20000];
+const PLAYS_PENDING = '\u2026 plays'; // a read in flight, never a number
+
+function getCachedPlayCounts() {
+  try {
+    const raw = localStorage.getItem(PLAYS_CACHE_KEY);
+    const data = raw ? JSON.parse(raw)?.data : null;
+    return data && typeof data === 'object' ? data : null;
+  } catch { return null; }
+}
+
+function setCachedPlayCounts(data) {
+  try { localStorage.setItem(PLAYS_CACHE_KEY, JSON.stringify({ ts: Date.now(), data })); }
+  catch { /* quota exceeded — ignore */ }
+}
+
+function playsLabel(n) {
+  return _playCountsKnown ? `${(n || 0).toLocaleString()} ${n === 1 ? 'play' : 'plays'}` : PLAYS_PENDING;
+}
+
+/**
+ * Ask for the play counts until they arrive, and paint them the moment they
+ * do. They used to be applied only after sign-in, the bank AND the signed-in
+ * player's mastery had all answered, so one slow read anywhere — and for a
+ * signed-in player there is one more of them — left every card blank.
+ */
+function loadPlayCounts(attempt = 0) {
+  return fetchCategoryPlayCounts()
+    .catch(e => { logger.warn('Host', 'Could not load play counts', e); return null; })
+    .then(counts => {
+      if (counts && typeof counts === 'object') {
+        applyPlayCounts(counts);
+        setCachedPlayCounts(counts);
+        return;
+      }
+      if (attempt < PLAYS_RETRY_MS.length) {
+        setTimeout(() => loadPlayCounts(attempt + 1), PLAYS_RETRY_MS[attempt]);
+      }
+    });
+}
+
+function applyPlayCounts(counts) {
+  categoryPlayCounts = counts;
+  _playCountsKnown = true;
+  for (const el of $$('.category-card__plays', categoryGrid)) {
+    const cat = el.closest('.category-card')?.dataset.category;
+    if (cat) el.textContent = playsLabel(counts[cat]);
+  }
+  for (const el of $$('[data-plays-key]')) el.textContent = playsLabel(counts[el.dataset.playsKey]);
+}
 
 function getCachedCategories() {
   try {
@@ -69,6 +128,8 @@ async function init() {
   document.body.style.opacity = '1';
 
   // 1) Instant render from cache OR show skeletons
+  const cachedPlays = getCachedPlayCounts();
+  if (cachedPlays) { categoryPlayCounts = cachedPlays; _playCountsKnown = true; }
   const cached = getCachedCategories();
   const hadCache = cached && cached.length > 0;
   if (hadCache) {
@@ -86,9 +147,17 @@ async function init() {
   // Listeners go on NOW. They used to wait for every read below, so a card
   // tapped while the page was still loading did nothing at all.
   attachListeners();
-  // Chaos mode needs migration 075; until then the switch is not offered.
+  // Draft and Random (migration 082) and Chaos (075): DRAWN FIRST, taken away
+  // only if the database definitely lacks them. They used to wait on the
+  // check and stay hidden when it failed or hung; the owner found Draft and
+  // Random missing on 2026-11-18 with both columns live.
+  $('#spin-entries')?.classList.remove('hidden');
+  $$('[data-chaos-setting]').forEach(el => el.classList.remove('hidden'));
+  draftAvailable().then(ok => {
+    if (!ok) $('#spin-entries')?.classList.add('hidden');
+  });
   chaosAvailable().then(ok => {
-    if (ok) $$('[data-chaos-setting]').forEach(el => el.classList.remove('hidden'));
+    if (!ok) $$('[data-chaos-setting]').forEach(el => el.classList.add('hidden'));
   });
   initThemeToggle();
   history.pushState({ page: 'host' }, '');
@@ -115,8 +184,7 @@ async function init() {
     }
     return fresh;
   });
-  const playCountsLoaded = fetchCategoryPlayCounts()
-    .catch(e => { logger.warn('Host', 'Could not load play counts', e); return null; });
+  loadPlayCounts();
 
   // 3) Auth (required before fetching user-specific data)
   try {
@@ -129,21 +197,17 @@ async function init() {
   const authUser = getCurrentUser();
   if (authUser?.user?.id) _isLoggedIn = true;
 
-  const [freshCategories, playCounts, masteryData] = await Promise.all([
+  const [freshCategories, masteryData] = await Promise.all([
     categoriesLoaded,
-    playCountsLoaded,
     _isLoggedIn
       ? fetchMasteryCounts(authUser.user.id).catch(e => { logger.warn('Host', 'Could not load mastery', e); return []; })
       : Promise.resolve([])
   ]);
 
   // 5) Apply results
-  // A failed read stays UNKNOWN — a blank line, never "0 plays" on every card.
-  if (playCounts && typeof playCounts === 'object') categoryPlayCounts = playCounts;
   if (masteryData && masteryData.length) {
     for (const m of masteryData) _masteryCounts[m.category] = (_masteryCounts[m.category] || 0) + m.mastered;
   }
-  _playCountsKnown = !!(playCounts && typeof playCounts === 'object');
 
   // 6) Patch the cards already on screen. A rebuild would close a subject the
   // player has already opened, now that the cards are tappable from the start.
@@ -184,10 +248,10 @@ function renderCategories(cats, playCounts = {}) {
     const ringHtml = _isLoggedIn ? `<div class="category-card__ring" style="--mastery-pct: ${pct}"></div>` : '';
     // Wild-card card shows a placeholder count — replaced with total DB count async
     const countId = cat.name === 'wild-card' ? 'id="wc-card-count"' : '';
-    // Unknown is a blank line, never "null questions" or "0 plays": these are
-    // drawn before the bank or the play counts have answered.
+    // Unknown is never "null questions" or "0 plays": these are drawn before
+    // the bank or the play counts have answered. Plays read "… plays" until then.
     const countText = cat.count == null ? '\u00a0' : `${cat.count} questions`;
-    const playsText = _playCountsKnown ? `${plays.toLocaleString()} plays` : '\u00a0';
+    const playsText = playsLabel(plays);
     return `
       <div class="category-card" data-category="${cat.name}" data-hiero="${meta.icon}"${tierAttr}>
         <div class="category-card__icon-wrap">
@@ -239,7 +303,7 @@ function patchCategoryCards(playCounts = {}) {
     const countEl = card.querySelector('.category-card__count');
     if (countEl && catName !== 'wild-card' && cat?.count != null) countEl.textContent = `${cat.count} questions`;
     const playsEl = card.querySelector('.category-card__plays');
-    if (playsEl && _playCountsKnown) playsEl.textContent = `${(playCounts[catName] || 0).toLocaleString()} plays`;
+    if (playsEl) playsEl.textContent = playsLabel(playCounts[catName]);
     // Update mastery ring
     if (_isLoggedIn) {
       const total = cat?.count || 1;
@@ -280,10 +344,10 @@ function renderSubcategoryLevel(catName, items, title, parentKey, icon) {
 
   // "All X" row — selects parentKey (null at top level = all in category)
   const allSubcategory = parentKey || '';
-  const allPlays = parentKey
-    ? (categoryPlayCounts[`${catName}/${parentKey}`] || 0)
-    : (categoryPlayCounts[catName] || 0);
-  const allPlaysHtml = allPlays > 0 ? `<span class="subcategory-row__plays">${allPlays.toLocaleString()} plays</span>` : '';
+  // Every row carries its count, zero included (owner, 2026-10-30): an
+  // untouched topic reading "0 plays" is an invitation, not a gap.
+  const allKey = parentKey ? `${catName}/${parentKey}` : catName;
+  const allPlaysHtml = `<span class="subcategory-row__plays" data-plays-key="${allKey}">${playsLabel(categoryPlayCounts[allKey])}</span>`;
   options.innerHTML = `
     <div class="subcategory-row subcategory-row--all" data-category="${catName}" data-subcategory="${allSubcategory}">
       <span class="subcategory-row__icon">${icon || ''}</span>
@@ -292,8 +356,8 @@ function renderSubcategoryLevel(catName, items, title, parentKey, icon) {
       ${allPlaysHtml}
     </div>
     ${items.map(s => {
-      const subPlays = categoryPlayCounts[`${catName}/${s.key}`] || 0;
-      const playsHtml = subPlays > 0 ? `<span class="subcategory-row__plays">${subPlays.toLocaleString()} plays</span>` : '';
+      const subKey = `${catName}/${s.key}`;
+      const playsHtml = `<span class="subcategory-row__plays" data-plays-key="${subKey}">${playsLabel(categoryPlayCounts[subKey])}</span>`;
       return `
       <div class="subcategory-row" data-category="${catName}" data-subcategory="${s.key}" ${s.children ? 'data-has-children="1"' : ''}>
         <span class="subcategory-row__icon">${s.emoji || s.icon}</span>
@@ -494,6 +558,18 @@ function attachListeners() {
     renderCategories(filtered, categoryPlayCounts);
   });
 
+  // Draft: the players choose the subjects in the lobby. Stored as a Wild
+  // Card option, so the room needs nothing new.
+  // Random: the same spin at Start with no lobby step.
+  for (const [id, key] of [['#btn-draft', DRAFT_KEY], ['#btn-random', RANDOM_KEY]]) {
+    $(id)?.addEventListener('click', () => {
+      selectedCategory = categories.find(c => c.name === 'wild-card') || { name: 'wild-card', count: null };
+      selectedSubcategory = key;
+      navStack = [];
+      showSettings(selectedCategory);
+    });
+  }
+
   // Category card selection (event delegation)
   categoryGrid.addEventListener('click', (e) => {
     const card = e.target.closest('.category-card');
@@ -614,7 +690,7 @@ function attachListeners() {
       // Update settings
       const settingKey = group.dataset.setting;
       const value = option.dataset.value;
-      if (settingKey === 'questionsPerGame' || settingKey === 'questionTimer' || settingKey === 'autoProceed' || settingKey === 'chaos') {
+      if (settingKey === 'questionsPerGame' || settingKey === 'questionTimer' || settingKey === 'autoProceed' || settingKey === 'chaos' || settingKey === 'spinEvery') {
         settings[settingKey] = parseInt(value, 10);
       } else {
         settings[settingKey] = value;
@@ -634,9 +710,14 @@ async function _updateSettingsBadge(cat) {
   $('.selected-category__icon').textContent = icon;
   $('.selected-category__name').textContent = label;
 
+  // "Spin" only means something when the subject is drawn at Start.
+  $$('[data-spin-setting]').forEach(el => el.classList.toggle('hidden', !spinKind(selectedSubcategory)));
+
   // Show subcategory count if selected, otherwise parent count
   const countEl = $('.selected-category__count');
-  if (selectedSubcategory === '__all_questions__') {
+  if (spinKind(selectedSubcategory)) {
+    countEl.textContent = '';
+  } else if (selectedSubcategory === '__all_questions__') {
     countEl.textContent = '';
     const allCount = await fetchAllOpenQuestionCount();
     countEl.textContent = `${allCount} questions`;
@@ -683,7 +764,9 @@ async function handleHostGame() {
     const { data, error } = await createRoom({
       hostName,
       category: selectedCategory.name,
-      subcategory: selectedSubcategory || null,
+      subcategory: (spinKind(selectedSubcategory)
+        ? spinKey(spinKind(selectedSubcategory), settings.spinEvery === 1)
+        : selectedSubcategory) || null,
       whoCanJoin: settings.whoCanJoin,
       questionsPerGame: settings.questionsPerGame,
       questionTimer: settings.questionTimer,
@@ -701,7 +784,7 @@ async function handleHostGame() {
     }
 
     if (!data) {
-      hostError.textContent = 'Room was not created. Check Supabase RLS policies on the rooms table.';
+      hostError.textContent = "Couldn't create room";
       showToast('Failed to create room', 'error');
       logger.error('Host', 'createRoom returned null data with no error — likely an RLS policy issue');
       resetHostButton();
@@ -731,7 +814,7 @@ async function handleHostGame() {
     if (authUser?.profile) {
       extras.avatarColor = authUser.profile.avatar_color;
       extras.avatarEmoji = authUser.profile.avatar_emoji;
-      extras.title = authUser.profile._cachedTitle || null;
+      extras.title = await seatTitle();
     }
     // Same as join: the identity is acquired at the moment a seat is taken.
     const seatUserId = await ensureAnonymousIdentity() || userId;

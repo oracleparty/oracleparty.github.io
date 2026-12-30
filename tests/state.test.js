@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
+  roundTimerSeconds,
   state,
   canControlGame,
   getCategoryLabel,
@@ -257,5 +258,103 @@ describe('showScreen mid-fade', () => {
     // screen the game has already left.
     expect(document.getElementById('b').classList.contains('active')).toBe(false);
     expect(document.getElementById('b').style.display).toBe('none');
+  });
+});
+
+// ============================================
+// A late echo must not repaint a host's verdict (2026-11-01: "I tapped once to
+// change it to correct, but visually it flipped two more times").
+// ============================================
+import { beginJudgement, endJudgement, judgementBusy, staleJudgementEcho, JUDGEMENT_ECHO_WINDOW_MS } from '../js/game/state.js';
+
+describe('a host verdict and its echoes', () => {
+  it('locks the toggle while the write is out, and frees it when it answers', () => {
+    beginJudgement('a1', true);
+    expect(judgementBusy('a1')).toBe(true);
+    endJudgement('a1', true);
+    expect(judgementBusy('a1')).toBe(false);
+  });
+
+  it('drops the round-history echo carrying the verdict from BEFORE the tap', () => {
+    beginJudgement('a2', true);
+    // record_round_history committed first: its echo says incorrect.
+    expect(staleJudgementEcho({ id: 'a2', is_correct: false })).toBe(true);
+    // the host's own write echoes: correct — drawn.
+    expect(staleJudgementEcho({ id: 'a2', is_correct: true })).toBe(false);
+    endJudgement('a2', true);
+  });
+
+  it('still drops a stale echo that lands after the write answered', () => {
+    beginJudgement('a3', true);
+    endJudgement('a3', true, 1000);
+    expect(staleJudgementEcho({ id: 'a3', is_correct: false }, 2000)).toBe(true);
+  });
+
+  it('treats everything after the own echo as news (a co-host can still change it)', () => {
+    beginJudgement('a4', true);
+    endJudgement('a4', true, 1000);
+    expect(staleJudgementEcho({ id: 'a4', is_correct: true }, 1100)).toBe(false);
+    expect(staleJudgementEcho({ id: 'a4', is_correct: false }, 1200)).toBe(false);
+  });
+
+  it('gives up guarding once the window has passed', () => {
+    beginJudgement('a5', true);
+    endJudgement('a5', true, 0);
+    expect(staleJudgementEcho({ id: 'a5', is_correct: false }, JUDGEMENT_ECHO_WINDOW_MS + 1)).toBe(false);
+  });
+
+  it('leaves answers nobody judged alone', () => {
+    expect(staleJudgementEcho({ id: 'never', is_correct: false })).toBe(false);
+  });
+});
+
+describe('roundTimerSeconds — the final question runs 15s longer (owner, 2026-11-02)', () => {
+  it('adds 15 seconds on the final question only', () => {
+    state.timerSeconds = 30;
+    expect(roundTimerSeconds('final_question')).toBe(45);
+    expect(roundTimerSeconds('question')).toBe(30);
+    expect(roundTimerSeconds('final_wager')).toBe(30);
+  });
+});
+
+// ============================================
+// A room read older than this phone's own advance (stress playtest, 2026-11-06)
+// ============================================
+import { trackOwnAdvance, readMayPredateOwnAdvance } from '../js/game/state.js';
+
+describe('a room read taken while this phone\'s own advance is being written', () => {
+  beforeEach(() => { state._ownAdvances = 0; state._ownAdvanceSettledAt = 0; });
+
+  it('is suspect while the advance is still out', () => {
+    let finish;
+    trackOwnAdvance(new Promise(r => { finish = r; }));
+    expect(readMayPredateOwnAdvance(Date.now())).toBe(true);
+    finish();
+  });
+
+  it('is suspect if the advance came back after the read was sent', async () => {
+    const issuedAt = Date.now() - 50;
+    await trackOwnAdvance(Promise.resolve());
+    await Promise.resolve();   // let the settle handler run
+    expect(state._ownAdvances).toBe(0);
+    expect(readMayPredateOwnAdvance(issuedAt)).toBe(true);
+  });
+
+  it('is believed once the advance had landed before the read was sent', async () => {
+    await trackOwnAdvance(Promise.resolve());
+    await Promise.resolve();
+    const issuedAt = state._ownAdvanceSettledAt + 1;
+    expect(readMayPredateOwnAdvance(issuedAt)).toBe(false);
+  });
+
+  it('a FAILED advance still counts as settled, so it cannot leave the phone deaf', async () => {
+    await trackOwnAdvance(Promise.reject(new Error('network'))).catch(() => {});
+    await Promise.resolve();
+    expect(state._ownAdvances).toBe(0);
+    expect(readMayPredateOwnAdvance(state._ownAdvanceSettledAt + 1)).toBe(false);
+  });
+
+  it('with no advance at all, every read is believed', () => {
+    expect(readMayPredateOwnAdvance(Date.now())).toBe(false);
   });
 });

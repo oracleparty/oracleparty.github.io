@@ -3,14 +3,15 @@
 // Wager grid, timer, answer submission.
 // ============================================
 
-import { state, canControlGame, currentGameAnswers, getCategoryLabel, getQuestionText, getCorrectAnswer, getAlternates,
-         showScreen, _isLeaving } from './state.js';
-import { $, transitionScreens, fuzzyMatch } from '../utils.js';
+import { state, roundTimerSeconds, canControlGame, currentGameAnswers, getCategoryLabel, getQuestionCategoryLabel, subjectCardFor, getQuestionText, getCorrectAnswer, getAlternates,
+         showScreen, _isLeaving, noteRoundShown, noteAnswerSent } from './state.js';
+import { playSubjectCard } from './category-spin.js';
+import { $, transitionScreens, fuzzyMatch, showToast } from '../utils.js';
 import { logger, recordFault } from '../logger.js';
 import { lastRequestMs } from '../db/client.js';
-import { WAGER_AUTO_SKIP_MS, TIMER_GRACE_MS, PHASE_ADVANCE_GRACE_MS, PHASE_BACKSTOP_POLL_MS, CLOCK_STAMP_TIMEOUT_MS } from '../constants.js';
-import { updateGameState, startClockOnServer, advancePhaseOnServer, setPhaseOnServer, submitAnswer, submitAnswerViaServer, fillBlankAnswersViaServer, fetchAnswersForQuestion, fetchAllAnswers, insertBlankAnswers, upsertAnswers, incrementQuestionsAnswered } from '../supabase.js';
-import { computeScoreEarned, findNextAvailableWager, answersForCurrentGame } from './scoring-helpers.js';
+import { WAGER_AUTO_SKIP_MS, SUBJECT_CARD_MS, TIMER_GRACE_MS, DRAFT_SAVE_DEBOUNCE_MS, PHASE_ADVANCE_GRACE_MS, PHASE_BACKSTOP_POLL_MS, CLOCK_STAMP_TIMEOUT_MS, DEPUTY_CLOCK_WAIT_MS } from '../constants.js';
+import { updateGameState, startClockOnServer, advancePhaseOnServer, setPhaseOnServer, submitAnswer, submitAnswerViaServer, fillBlankAnswersViaServer, saveDraftOnServer, fetchAnswersForQuestion, fetchAllAnswers, insertBlankAnswers, upsertAnswers, incrementQuestionsAnswered } from '../supabase.js';
+import { computeScoreEarned, findNextAvailableWager, answersForCurrentGame, buildUsedWagersMap, buildDisqualifiedSet } from './scoring-helpers.js';
 import { getServerTimeLeft as _getServerTimeLeft } from './timer-helpers.js';
 import { hideChatBar, _appendLocalChatNotice } from './chat.js';
 import { showHostSettingsGear } from './host.js';
@@ -50,7 +51,8 @@ export function showQuestionScreen() {
     return;
   }
 
-  $('#question-category').textContent = getCategoryLabel();
+  const categoryLabel = getQuestionCategoryLabel(q);
+  $('#question-category').textContent = categoryLabel;
 
   $('#question-text').textContent = getQuestionText(q);
 
@@ -66,6 +68,8 @@ export function showQuestionScreen() {
     && state._renderedFinalRound === !!state.isFinalWagerRound;
   state._renderedQuestion = state.currentQuestion;
   state._renderedFinalRound = !!state.isFinalWagerRound;
+  noteRoundShown(state.currentQuestion, q?.id);
+
 
   if (!sameQuestion) {
     $('#answer-form').classList.remove('answer-input--submitted');
@@ -138,6 +142,29 @@ export function showQuestionScreen() {
 
   // Determine if we should skip the sync buffer (reconnect with existing timer)
   const isReconnect = !!state.questionStartedAt;
+
+  // "Spin: Every question": the subject card plays first. It
+  // covers the sync pause below (which waits for the longer of the two), so the host stamps the clock only once it has gone.
+  // A re-render of the same round waits out what is left of its card rather
+  // than starting the clock underneath it.
+  let cardWaitMs = 0;
+  if (!isReconnect) {
+    const card = !sameQuestion ? subjectCardFor(q) : null;
+    if (card) {
+      state._subjectCardEndsAt = Date.now() + SUBJECT_CARD_MS;
+      cardWaitMs = SUBJECT_CARD_MS;
+      playSubjectCard({
+        overlay: $('#subject-card'),
+        kicker: state.isFinalWagerRound ? 'Final Question' : `Question ${state.currentQuestion + 1}`,
+        options: card.options,
+        winner: card.winner,
+        durationMs: SUBJECT_CARD_MS,
+      });
+    } else if (sameQuestion) {
+      cardWaitMs = Math.max(0, (state._subjectCardEndsAt || 0) - Date.now());
+    }
+  }
+  if (!sameQuestion && !cardWaitMs) state._subjectCardEndsAt = 0;
 
   if (!isReconnect) {
     // Hide interactive elements during sync buffer
@@ -231,6 +258,28 @@ export function showQuestionScreen() {
           updateGameState(state.room.id, { question_started_at: startedAt })
             .catch(err => logger.warn('Game', 'Could not stamp the round clock', err));
         }
+      } else if (state.isDeputy) {
+        // THE HOST IS AWAY: THE DEPUTY STARTS THE CLOCK, IF NOBODY HAS.
+        //
+        // The crown does not move — this is the same stand-in that may already
+        // press Next. It waits DEPUTY_CLOCK_WAIT_MS and stamps only if this
+        // round still has no stamp, so a host who is merely slow wins, and a
+        // second stamp never resets a timer that is already running. No local
+        // estimate on failure: the server's backstop still repairs it.
+        const round = state.currentQuestion;
+        const phase = state.isFinalWagerRound ? 'final_question' : 'question';
+        setTimeout(() => {
+          if (!state.isDeputy || state.room.isHost) return;
+          if (state.currentQuestion !== round || state.gamePhase !== phase) return;
+          if (state.questionStartedAt) return;
+          startClockOnServer(state.room.id, phase, round)
+            .then(served => {
+              if (served && state.currentQuestion === round && !state.questionStartedAt) {
+                state.questionStartedAt = served;
+              }
+            })
+            .catch(err => logger.warn('Game', 'Deputy could not stamp the round clock', err));
+        }, DEPUTY_CLOCK_WAIT_MS);
       }
 
       // Start timer from server timestamp
@@ -238,11 +287,11 @@ export function showQuestionScreen() {
 
       // Focus the answer input for quick typing
       $('#answer-input').focus({ preventScroll: true });
-    }, WAGER_AUTO_SKIP_MS);
+    }, Math.max(WAGER_AUTO_SKIP_MS, cardWaitMs));
   }
 
   $('#btn-submit-answer').onclick = handleSubmitAnswer;
-  $('#answer-input').oninput = refreshSubmitButton;
+  $('#answer-input').oninput = () => { refreshSubmitButton(); scheduleDraftSave(); };
   $('#answer-input').onkeydown = (e) => {
     if (e.key === 'Enter' && !state.hasSubmitted) {
       handleSubmitAnswer();
@@ -283,9 +332,12 @@ function renderWagerGrid() {
     if (state.usedWagers.has(i)) {
       const wasCorrect = state.usedWagers.get(i);
       btn.classList.add(wasCorrect ? 'wager-btn--correct' : 'wager-btn--incorrect');
-    } else {
-      btn.addEventListener('click', () => selectWager(i, btn));
     }
+    // EVERY button listens and asks at the tap whether the bet is still held,
+    // so reconcileUsedWagers can re-mark a grid that is already on screen
+    // without rebuilding it under somebody's finger (a rebuilt button between
+    // touchstart and click never fires — CLAUDE.md, 2026-09-14).
+    btn.addEventListener('click', () => { if (!state.usedWagers.has(i)) selectWager(i, btn); });
 
     grid.appendChild(btn);
   }
@@ -306,6 +358,80 @@ function renderWagerGrid() {
   }
 }
 
+/**
+ * THE BETS THIS PHONE OFFERS ARE THE BETS THE SERVER STILL HOLDS (stress
+ * playtest, 2026-11-06).
+ *
+ * state.usedWagers was only ever written by this phone's OWN successful
+ * submit. Two roads left it wrong, and both were found by scenario-lastsecond:
+ *   * a last-second answer refused as late returns early (the 2026-11-05 fix
+ *     that stops the loop) and records nothing — while the server's fill spent
+ *     the lowest bet, or the bet a draft carried;
+ *   * an auto-submitted blank loses the race to the host's fill
+ *     (ON CONFLICT DO NOTHING), and this phone recorded its own choice while
+ *     the stored row holds the fill's.
+ * Either way the grid offered a bet already spent, and the server silently
+ * swapped the next pick for another — "I bet 5 and it said I bet 1".
+ *
+ * So every time the scores are read, the map is rebuilt from the same rows
+ * (updateScores calls this — no extra trip), exactly as a reconnect already
+ * rebuilds it. A round the read has no row for yet keeps what this phone's own
+ * accepted submit recorded: that write had landed, so the read simply predates
+ * it. If the grid is already on screen it is re-marked in place.
+ */
+export function reconcileUsedWagers(allAnswers) {
+  if (!state.room?.playerId || !Array.isArray(allAnswers) || !state.totalQuestions) return;
+  const mine = allAnswers.filter(a => String(a.player_id) === String(state.room.playerId));
+  state.disqualifiedQuestions = buildDisqualifiedSet(allAnswers);
+  const next = buildUsedWagersMap(mine, state.totalQuestions, state.disqualifiedQuestions);
+  const stored = new Set(mine.map(a => Number(a.question_number)));
+  for (const [round, { wager, correct }] of state._myWagerByRound || []) {
+    if (stored.has(round) || state.disqualifiedQuestions.has(round)) continue;
+    if (round < state.totalQuestions && wager) next.set(wager, correct);
+  }
+  const same = next.size === state.usedWagers.size
+    && [...next].every(([v, ok]) => state.usedWagers.get(v) === ok);
+  state.usedWagers = next;
+  if (!same) syncWagerGrid();
+}
+
+/** A bet the server took for `round`, recorded for the grid and the reconcile. */
+function recordSpentWager(round, wager, correct) {
+  if (round >= state.totalQuestions || !wager) return;
+  state.usedWagers.set(wager, correct);
+  (state._myWagerByRound ||= new Map()).set(round, { wager, correct });
+  syncWagerGrid();
+}
+
+/** Re-mark the wager buttons on screen from state.usedWagers, in place. */
+function syncWagerGrid() {
+  if (state.isFinalWagerRound || state.hasSubmitted || state.gamePhase !== 'question') return;
+  if (state._renderedQuestion !== state.currentQuestion) return;
+  const grid = $('#wager-grid');
+  const buttons = grid ? grid.querySelectorAll('.wager-btn') : [];
+  if (!buttons.length) return;
+  for (const btn of buttons) {
+    const v = Number(btn.dataset.value);
+    const used = state.usedWagers.has(v);
+    btn.classList.toggle('wager-btn--correct', used && state.usedWagers.get(v) === true);
+    btn.classList.toggle('wager-btn--incorrect', used && state.usedWagers.get(v) !== true);
+    if (used) btn.classList.remove('wager-btn--selected');
+  }
+  // A bet picked on a button the server has since said is spent is not a bet.
+  if (state.wagerExplicitlySelected && state.usedWagers.has(state.currentWager)) {
+    state.wagerExplicitlySelected = false;
+    state.currentWager = null;
+  }
+  // The last-one-left rule, exactly as renderWagerGrid applies it.
+  const available = grid.querySelectorAll('.wager-btn:not(.wager-btn--correct):not(.wager-btn--incorrect)');
+  if (available.length === 1 && !state.wagerExplicitlySelected) {
+    available[0].classList.add('wager-btn--selected');
+    state.currentWager = Number(available[0].dataset.value);
+    state.wagerExplicitlySelected = true;
+  }
+  refreshSubmitButton();
+}
+
 function selectWager(value, btnEl) {
   const prev = $('#wager-grid .wager-btn--selected');
   if (prev) prev.classList.remove('wager-btn--selected');
@@ -316,6 +442,8 @@ function selectWager(value, btnEl) {
   $('#wager-error').textContent = '';
 
   refreshSubmitButton();
+  // The draft carries the bet, so a changed bet is a changed draft.
+  scheduleDraftSave();
 }
 
 /**
@@ -352,13 +480,13 @@ function refreshSubmitButton() {
  * Returns fractional seconds for precise bar rendering.
  */
 function getServerTimeLeft() {
-  return _getServerTimeLeft(state.questionStartedAt, state.serverTimeOffset, state.timerSeconds);
+  return _getServerTimeLeft(state.questionStartedAt, state.serverTimeOffset, roundTimerSeconds());
 }
 
 /** Update both question-screen and reveal-screen timer displays */
 function updateTimerDisplay(timeLeft) {
   const secs = Math.max(0, Math.ceil(timeLeft));
-  const pct = `${Math.max(0, (timeLeft / state.timerSeconds) * 100)}%`;
+  const pct = `${Math.max(0, (timeLeft / roundTimerSeconds()) * 100)}%`;
   const warn = secs <= 5;
 
   // Question screen timer
@@ -564,6 +692,20 @@ async function handleTimerExpired() {
 
   state.timerExpired = true;
 
+  // THE ROUND WHOSE CLOCK RAN OUT, fixed here and never re-read (stress
+  // playtest, 2026-11-06). A phone put in a pocket holds its timers; when it
+  // comes back this fires for the round it LEFT, and on a slow link the chain
+  // below — auto-submit, read, fill — takes seconds. Meanwhile the phone has
+  // caught up with the room, which may be on that round's scoreboard or the
+  // NEXT question. The host's phase write at the end then rewound the room to
+  // `reveal` (seen at +92s in scenario-background --who=Alice), and against a
+  // newer question it would end that question for everybody. So the
+  // controller's half only runs while this phone still believes the round is
+  // open.
+  const round = state.currentQuestion;
+  const stillOpenHere = () => state.currentQuestion === round
+    && (state.gamePhase === 'question' || state.gamePhase === 'final_question');
+
   // Hide the reveal screen timer (round is over)
   const revealTimer = $('#reveal-timer');
   if (revealTimer) revealTimer.style.display = 'none';
@@ -588,18 +730,21 @@ async function handleTimerExpired() {
   }
 
   // Host/cohost: auto-submit blank for any players who didn't answer, then broadcast reveal.
-  if (canControlGame()) {
+  if (canControlGame() && !stillOpenHere()) {
+    logger.warn('Game', 'the round this clock was for has already closed here; not closing it again', {
+      round, phone: `${state.gamePhase}@${state.currentQuestion}` });
+  } else if (canControlGame()) {
     // Re-fetch answers to ensure we have the host's just-submitted answer
-    const freshAnswers = currentGameAnswers(await fetchAnswersForQuestion(state.room.id, state.currentQuestion));
-    state.currentAnswers = freshAnswers;
+    const freshAnswers = currentGameAnswers(await fetchAnswersForQuestion(state.room.id, round));
+    if (stillOpenHere()) state.currentAnswers = freshAnswers;
     const submittedIds = new Set(freshAnswers.map(a => String(a.player_id)));
-    const q = state.questions[state.currentQuestion];
+    const q = state.questions[round];
 
     // One call, and the database works out who is missing and what each of them
     // still holds — including the locked-final-wager rows this used to need a
     // whole second pass for. It is idempotent, so it does not matter how many
     // phones make it.
-    const served = await fillBlankAnswersViaServer(state.room.id, state.currentQuestion);
+    const served = await fillBlankAnswersViaServer(state.room.id, round);
 
     if (q && !served.ok) {
       // Each absent player burns their OWN lowest unused wager, not a hardcoded
@@ -621,7 +766,7 @@ async function handleTimerExpired() {
         blanks.push({
           roomId: state.room.id,
           playerId: p.id,
-          questionNumber: state.currentQuestion,
+          questionNumber: round,
           questionId: q.id,
           wager: findNextAvailableWager(used, state.totalQuestions)
         });
@@ -659,12 +804,14 @@ async function handleTimerExpired() {
           await upsertAnswers(unanswered.map(a => ({
             roomId: state.room.id,
             playerId: a.player_id,
-            questionNumber: state.currentQuestion,
+            questionNumber: round,
             questionId: q.id,
-            wager: 0,
+            // Locked is locked, and a blank under a locked bet loses it
+            // (owner, 2026-11-02) — the same rule as migration 079.
+            wager: a.wager || 0,
             submittedAnswer: '',
             isCorrect: false,
-            scoreEarned: 0
+            scoreEarned: -(a.wager || 0)
           })), 'finalWagerBlankFill (fallback — op_fill_blank_answers was unreachable)');
         }
       }
@@ -673,11 +820,16 @@ async function handleTimerExpired() {
     // The host's OWN timer path. op_advance_phase (056) is the backstop for
     // when nobody is driving; this is the ordinary case, and it goes through
     // the server too so that `rooms` can be locked without it breaking.
-    setPhaseOnServer(state.room.id, state.room.playerId, null, 'reveal')
-      .then(served => {
-        if (!served) return updateGameState(state.room.id, { game_phase: 'reveal' });
-      })
-      .catch(err => logger.error('Game', 'Failed to broadcast reveal phase', err));
+    if (!stillOpenHere()) {
+      logger.warn('Game', 'the room moved on while this round was being closed; not writing reveal', {
+        round, phone: `${state.gamePhase}@${state.currentQuestion}` });
+    } else {
+      setPhaseOnServer(state.room.id, state.room.playerId, null, 'reveal')
+        .then(served => {
+          if (!served) return updateGameState(state.room.id, { game_phase: 'reveal' });
+        })
+        .catch(err => logger.error('Game', 'Failed to broadcast reveal phase', err));
+    }
   }
 
   // If host/co-host and already on reveal, enable the appropriate button and update text
@@ -724,9 +876,113 @@ async function handleSubmitAnswer() {
  * them where they are — and WRONG for a phase handler, where the room has
  * already moved and this phone's late auto-submit is a separate question.
  */
+/**
+ * The wager an answer is sent with. One rule for a deliberate submit, an
+ * auto-submit and a draft sent as the phone leaves the page.
+ *
+ * THE FINAL ROUND KEEPS ITS BET WHETHER OR NOT ANYTHING WAS TYPED (owner,
+ * 2026-11-02: "lose the bet"). It used to stake 0 on a blank, so a player who
+ * locked 20 and walked away lost nothing — reported as "my friend bet 20 and
+ * it showed he bet zero". A player who never locked a wager holds 0 here
+ * (the wager clock commits 0 for somebody who never touched the screen), so
+ * absence alone still costs nothing; a deliberate bet is a bet.
+ */
+function wagerForSubmit(isBlank = false) {
+  // A blank from somebody who never LOCKED a bet stakes nothing: finalWager
+  // defaults to 20 to punish indecision on a typed answer, and absence is not
+  // indecision.
+  if (state.isFinalWagerRound) {
+    if (isBlank && !state.finalWagerLocked) return 0;
+    return state.finalWager || 0;
+  }
+  if (state.currentWager) return state.currentWager;
+  const wager = findNextAvailableWager(state.usedWagers, state.totalQuestions);
+  logger.warn('Game', 'doSubmitAnswer: no wager selected, auto-assigned ' + wager);
+  return wager;
+}
+
+let _lastDraftSent = null;
+
+/**
+ * KEEP WHAT IS TYPED AS A DRAFT WHILE THEY TYPE (owner, 2026-11-05).
+ *
+ * Every phone sends its box when the clock runs out, but on a slow database
+ * that send can land after the server's deadline and be refused, leaving the
+ * blank the fill already wrote: "No answer" for somebody who had typed one.
+ * So a pause in typing saves a DRAFT (migration 081) — a separate table the
+ * fill reads only when no real answer has arrived. It does not lock the bet
+ * and does not show the player as answered; Submit still works exactly as it
+ * did. An emptied box saves an empty draft, so deleted text cannot stand.
+ */
+let _lastDraftKey = null;
+function scheduleDraftSave() {
+  if (state._draftTimerId) clearTimeout(state._draftTimerId);
+  state._draftTimerId = setTimeout(() => {
+    state._draftTimerId = null;
+    saveDraftNow();
+  }, DRAFT_SAVE_DEBOUNCE_MS);
+}
+function saveDraftNow() {
+  if (state.hasSubmitted || !state.room?.playerId) return;
+  if (state.gamePhase !== 'question' && state.gamePhase !== 'final_question') return;
+  const round = state.currentQuestion;
+  const text = String($('#answer-input')?.value || '').trim();
+  // Only the bet the player actually picked; otherwise the server takes their
+  // lowest unspent one, the same as a blank would. The final round's bet is
+  // locked on its row and the server uses that.
+  const wager = (!state.isFinalWagerRound && state.wagerExplicitlySelected) ? state.currentWager : null;
+  const key = `${round}:${wager}:${text}`;
+  if (key === _lastDraftKey) return;
+  // Nothing to say until something has been typed this round.
+  if (!text && !(_lastDraftKey || '').startsWith(`${round}:`)) return;
+  _lastDraftKey = key;
+  if (text) noteAnswerSent(round, state.questions[round]?.id, text);
+  saveDraftOnServer({
+    roomId: state.room.id,
+    playerId: state.room.playerId,
+    questionNumber: round,
+    answer: text,
+    wager,
+  }).catch(err => logger.warn('Game', 'draft not saved', err));
+}
+
+/**
+ * SEND WHAT IS TYPED WHEN THE PHONE LEAVES THE PAGE (owner, 2026-11-02).
+ *
+ * Every round auto-submits the box when the timer runs out — but only on a
+ * page that is still running. A player who switched apps mid-question came
+ * back to a closed round and a server-written blank, though they had typed
+ * an answer: "it should be like every other question and auto submit".
+ *
+ * This is a DRAFT, not a submit: nothing on this screen changes and
+ * hasSubmitted stays false, so a player who comes back in time can keep
+ * typing and press Submit, which overwrites it (op_submit_answer upserts
+ * while the round is open). Server path only and fire-and-forget: the page
+ * may be frozen a moment later, and a refused draft has nothing to say.
+ */
+export function sendDraftAnswer() {
+  if (state.hasSubmitted || !state.room?.playerId) return;
+  if (state.gamePhase !== 'question' && state.gamePhase !== 'final_question') return;
+  const input = $('#answer-input');
+  const text = String(input?.value || '').trim();
+  if (!text) return;
+  const key = `${state.currentQuestion}:${text}`;
+  if (_lastDraftSent === key) return;
+  _lastDraftSent = key;
+  noteAnswerSent(state.currentQuestion, state.questions[state.currentQuestion]?.id, text);
+  submitAnswerViaServer({
+    roomId: state.room.id,
+    playerId: state.room.playerId,
+    questionNumber: state.currentQuestion,
+    answer: text,
+    wager: wagerForSubmit()
+  }).catch(err => logger.warn('Game', 'draft answer not sent', err));
+}
+
 export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowReveal = true } = {}) {
   if (state.hasSubmitted) return;
   state.hasSubmitted = true;
+  if (state._draftTimerId) { clearTimeout(state._draftTimerId); state._draftTimerId = null; }
 
   // SAY SOMETHING — DO NOT JUST GO GREY.
   //
@@ -748,7 +1004,15 @@ export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowRevea
   $('#btn-submit-answer').disabled = true;
   $('#btn-submit-answer').textContent = 'Sending\u2026';
 
-  const q = state.questions[state.currentQuestion];
+  // THE ROUND THIS ANSWER IS FOR, fixed at the tap (stress playtest,
+  // 2026-11-06). Everything below waits on the network, and a phone that
+  // catches up with the room meanwhile moves state.currentQuestion on: the
+  // refused-then-fallback write below once read it AFTER its await and filed
+  // a round-1 answer — round 1's question, round 1's bet — in round 2's slot,
+  // and the server then kept that bet for the real round-2 answer (spent once,
+  // only once), so one bet was spent twice. scenario-background --return-lag.
+  const round = state.currentQuestion;
+  const q = state.questions[round];
   if (!q) {
     // No question loaded means nothing can be written, and the player is still
     // looking at this screen. Give the control back rather than leaving them
@@ -762,21 +1026,7 @@ export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowRevea
   const alternates = getAlternates(q);
   const isCorrect = answer ? fuzzyMatch(answer, correctAnswer, alternates) : false;
   const isBlank = !String(answer || '').trim();
-  let wager;
-  if (state.isFinalWagerRound) {
-    // A blank final answer wagers 0 whatever was locked in. The final wager is
-    // the only round that can SUBTRACT points, and losing 20 for a question you
-    // were never present to attempt is not a bet, it is a penalty for going
-    // away — which no other round in this game imposes. Someone who typed
-    // something and got it wrong still pays: they made the bet.
-    wager = isBlank ? 0 : (state.finalWager || 0);
-  } else if (state.currentWager) {
-    wager = state.currentWager;
-  } else {
-    // Fallback: find lowest available wager (centralised in scoring-helpers)
-    wager = findNextAvailableWager(state.usedWagers, state.totalQuestions);
-    logger.warn('Game', 'doSubmitAnswer: no wager selected, auto-assigned ' + wager);
-  }
+  const wager = wagerForSubmit(isBlank);
   const scoreEarned = computeScoreEarned(isCorrect, wager, state.isFinalWagerRound);
 
   // An AUTO-submitted blank must never overwrite an answer that is already
@@ -819,14 +1069,20 @@ export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowRevea
   // nothing is ever lost silently. Auto-submits and callers that own the
   // screen are unchanged.
   let optimisticId = null;
+  const roundAtSubmit = round;
+  // Noted BEFORE the optimistic row is drawn: drawing it runs the
+  // [AnswerNotMine] recorder, which read this row as "text this page never
+  // sent" and filed a false report on every deliberate Submit since 11-03 —
+  // sharing recordFault's ten-a-minute budget with the reports that matter.
+  if (!(autoSubmit && isBlank)) noteAnswerSent(round, q.id, answer);
   if (!autoSubmit && thenShowReveal && _showRevealScreen) {
-    optimisticId = `optimistic-${state.room.playerId}-${state.currentQuestion}`;
+    optimisticId = `optimistic-${state.room.playerId}-${round}`;
     state.currentAnswers = (state.currentAnswers || []).filter(a =>
       !(String(a.player_id) === String(state.room.playerId)
-        && Number(a.question_number) === Number(state.currentQuestion)));
+        && Number(a.question_number) === Number(round)));
     state.currentAnswers.push({
       id: optimisticId, room_id: state.room.id, player_id: state.room.playerId,
-      question_number: state.currentQuestion, question_id: q.id,
+      question_number: round, question_id: q.id,
       submitted_answer: answer, wager, is_correct: isCorrect, score_earned: scoreEarned,
     });
     _showRevealScreen();
@@ -836,16 +1092,18 @@ export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowRevea
     submitResult = await insertBlankAnswers([{
       roomId: state.room.id,
       playerId: state.room.playerId,
-      questionNumber: state.currentQuestion,
+      questionNumber: round,
       questionId: q.id,
-      wager
+      wager,
+      scoreEarned
     }]).then(() => ({ data: null, error: null }), error => ({ data: null, error }));
+    if (state.currentQuestion !== round) return;   // see "a write that outlived its round" below
   } else {
     const sentAt = performance.now();
     const server = await submitAnswerViaServer({
       roomId: state.room.id,
       playerId: state.room.playerId,
-      questionNumber: state.currentQuestion,
+      questionNumber: round,
       answer,
       wager
     });
@@ -857,7 +1115,18 @@ export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowRevea
     if (totalMs >= 2000) {
       const netMs = lastRequestMs('rest:rpc/op_submit_answer');
       recordFault('SlowSubmit', `Submit took ${totalMs}ms`,
-        `network ${netMs ?? '?'}ms, waiting in the phone ${netMs == null ? '?' : totalMs - netMs}ms, round ${state.currentQuestion}, auto=${autoSubmit}`);
+        `network ${netMs ?? '?'}ms, waiting in the phone ${netMs == null ? '?' : totalMs - netMs}ms, round ${round}, auto=${autoSubmit}`);
+    }
+    // A WRITE THAT OUTLIVED ITS ROUND. The phone has moved on while this was
+    // out; nothing below — the fallback write, the screen, this round's flags —
+    // belongs to the round now on screen. Only the bet, if the server took it.
+    if (state.currentQuestion !== round) {
+      if (server.row && !server.row.rejected) {
+        recordSpentWager(round, server.row.wager ?? wager, !!server.row.is_correct);
+      }
+      logger.warn('Game', 'an answer came back after this phone left its round; leaving the new round alone', {
+        round, now: state.currentQuestion, refused: server.row?.rejected || null });
+      return;
     }
     if (server.row && !server.row.rejected) {
       verdict = !!server.row.is_correct;
@@ -874,7 +1143,7 @@ export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowRevea
       submitResult = await submitAnswer({
         roomId: state.room.id,
         playerId: state.room.playerId,
-        questionNumber: state.currentQuestion,
+        questionNumber: round,
         questionId: q.id,
         wager,
         submittedAnswer: answer,
@@ -893,6 +1162,38 @@ export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowRevea
   // shown as "no answer" on reveal (because host's auto-submit pass writes a
   // blank for them), and silently loses their actual answer.
   if (submitResult && submitResult.error && !autoSubmit) {
+    // A ROUND THAT HAS CLOSED CANNOT BE GONE BACK TO (owner's playtest,
+    // 2026-11-05: "it kept jumping back and forth between same question and
+    // answer ... couldn't even advance"). The screen moved on the tap; if the
+    // save then failed BECAUSE the round is over — the server said "time is
+    // up", or the room has already moved to the reveal while the write was out
+    // — the question screen is a dead end: the room's `reveal` phase has
+    // already been handled (or is about to be, and the reveal screen is where
+    // it lands), handlePhaseTransition refuses a phase it is already on, and
+    // the host's Next button lives on the reveal. Putting the host back there
+    // stranded the game, and every re-Submit went round the same loop. A
+    // refusal on a closed round means the row already standing (the blank
+    // fill's) is the answer, so stay on the reveal and redraw it.
+    const sameRound = state.currentQuestion === roundAtSubmit;
+    const roundStillOpen = sameRound
+      && (state.gamePhase === 'question' || state.gamePhase === 'final_question')
+      && serverRefusal !== 'time is up';
+    if (optimisticId && !roundStillOpen) {
+      state.currentAnswers = (state.currentAnswers || []).filter(a => a.id !== optimisticId);
+      logger.warn('Game', 'the round closed before this answer landed; staying on the reveal', {
+        reason: serverRefusal || submitResult.error?.code || 'write failed', round: roundAtSubmit, phase: state.gamePhase
+      });
+      if (!sameRound) return;   // the room has moved on; that round's screen owns nothing now
+      if (serverRefusal === 'time is up' || state.gamePhase !== 'question') {
+        showToast("Time's up — your answer arrived too late", 'info');
+      }
+      // Redraw from the server's rows (the blank that stands) unless the
+      // verdicts are already up, which drew from their own read.
+      if (state.onRevealScreen && !state.resultsRevealed && _showRevealScreen) _showRevealScreen();
+      if (canControlGame() && _enableRevealButton) _enableRevealButton();
+      if (canControlGame() && _updateRevealButtonText) _updateRevealButtonText();
+      return;
+    }
     state.hasSubmitted = false;
     if (optimisticId) {
       // The screen moved on the tap; the save did not land. Back to the
@@ -931,6 +1232,11 @@ export async function doSubmitAnswer(answer, { autoSubmit = false, thenShowRevea
   // handed back a different value, because it refuses to let one number be
   // spent twice and this screen can be out of date about what is left.
   state.usedWagers.set(wagerFinal, verdict);
+  // Per round as well, for reconcileUsedWagers: a scores read taken before
+  // this write landed must not hand the bet back.
+  if (!state.isFinalWagerRound) {
+    (state._myWagerByRound ||= new Map()).set(roundAtSubmit, { wager: wagerFinal, correct: !!verdict });
+  }
 
   // Track question answered (fire-and-forget, skip final wager round)
   if (!state.isFinalWagerRound) {

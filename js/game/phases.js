@@ -4,9 +4,12 @@
 // ============================================
 
 import { $, transitionScreens, escapeHtml, navigateWithFadeReplace } from '../utils.js';
-import { findNextAvailableWager, countAnswersFrom } from './scoring-helpers.js';
+import { findNextAvailableWager, countAnswersFrom, answerScoreSig } from './scoring-helpers.js';
 import { isStaleRoomEvent } from './phase-order.js';
 import { getCountdownElapsed, isStampForCurrentRound } from './timer-helpers.js';
+import { CATEGORY_META } from '../categories.js';
+import { isSpinRoom, isDraftRoom, validPick, spinWeights, spinsEveryQuestion } from '../draft-logic.js';
+import { playCategorySpin } from './category-spin.js';
 import { determineNextHost, findAbsentPlayers } from './host-promotion.js';
 import { logger, recordFault } from '../logger.js';
 import { COUNTDOWN_DELAY_MS, COUNTDOWN_STEP_MS, COUNTDOWN_TRANSITION_MS, COUNTDOWN_FINISH_MS, STALE_TIMEOUT_MS, DISCONNECTED_TIMEOUT_MS, HOST_HANDOVER_MS, PHASE_BACKSTOP_POLL_MS, CLOCK_STAMP_TOLERANCE_MS } from '../constants.js';
@@ -37,6 +40,9 @@ import {
   _deferredPhase, setDeferredPhase,
   _staleCheckCount, setStaleCheckCount,
   beginRoundClock,
+  staleJudgementEcho,
+  getQuestionText, getCorrectAnswer,
+  noteDraftPick, playedCategory, playedSubcategory,
 } from './state.js';
 import { showChatBar, hideChatBar } from './chat.js';
 import { initHostSettingsPanel, showHostSettingsGear, hideHostSettingsGear, syncChaosDisplay } from './host.js';
@@ -48,7 +54,7 @@ import {
 } from './reveal.js';
 import {
   showScoresScreen, showFinalWagerScreen, showResultsScreen,
-  updateScores, updateFinalWagerPlayerList, handleRevealFinalQuestion,
+  updateScores, updateFinalWagerPlayerList, handleRevealFinalQuestion, refreshFwRevealGate,
   showScoreEditSheet, clearFinalWagerTimer, showNextButtonOnScores,
 } from './scores.js';
 
@@ -214,6 +220,7 @@ function _activateHostControlsForCurrentPhase() {
     if (revealBtn && state.finalWagerLocked) {
       revealBtn.classList.remove('hidden');
       revealBtn.onclick = handleRevealFinalQuestion;
+      refreshFwRevealGate();
     }
   }
 
@@ -352,6 +359,8 @@ export function handleRoomChange(payload) {
     state.questionStartedAt = question_started_at;
   }
 
+  noteDraftPick(payload.new);
+
   // Track countdown start timestamp
   if (countdown_started_at) {
     state.countdownStartedAt = countdown_started_at;
@@ -440,12 +449,37 @@ export function handleRoomChange(payload) {
   // so showQuestionScreen() displays the correct (difficulty-matched) question.
   // Same blocking pattern as the initial-load fetch above.
   if (questionIdsChanged && (game_phase === 'final_question' || game_phase === 'difficulty_vote')) {
+    // THE ROOM MAY HAVE MOVED ON WHILE THE LIST WAS FETCHED (2026-11-06,
+    // scenario-finalslow). On a very slow link the host can reveal the final
+    // answers before this fetch comes back; the reveal arrives, is handled, and
+    // then this called handlePhaseTransition('final_question') regardless —
+    // putting the final question back on screen after its answers were shown.
+    // The same "read after an await" shape the stress playtest found four
+    // times. A phone already past this round's question leaves it be, and
+    // corrects the screen it is on, which was drawn from the OLD list.
+    const forRound = current_question;
+    const proceed = () => {
+      const roundOver = ['reveal', 'answer_reveal', 'scores_reveal', 'results'].includes(state.gamePhase);
+      if (state.currentQuestion !== forRound || roundOver) {
+        logger.warn('Game', 'the room moved on while the question list was fetched; not going back', {
+          event: `${game_phase}@${forRound}`, phone: `${state.gamePhase}@${state.currentQuestion}` });
+        const q = state.questions[state.currentQuestion];
+        if (q && state.onRevealScreen && state.currentQuestion === forRound) {
+          const textEl = $('#reveal-question-text');
+          if (textEl) textEl.textContent = getQuestionText(q);
+          const answerEl = $('#reveal-answer');
+          if (answerEl) answerEl.textContent = getCorrectAnswer(q);
+        }
+        return;
+      }
+      if (game_phase) handlePhaseTransition(game_phase);
+    };
     fetchQuestionsByIds(question_ids).then(qs => {
       if (qs.length > 0) { state.questions = qs; resolveFieldMap(qs[0]); }
-      if (game_phase) handlePhaseTransition(game_phase);
+      proceed();
     }).catch(() => {
       // Fetch failed — proceed with old questions as fallback
-      if (game_phase) handlePhaseTransition(game_phase);
+      proceed();
     });
     return;
   }
@@ -493,29 +527,20 @@ function _showLobbyReturnNotice() {
     return;
   }
 
-  const notice = document.createElement('div');
-  notice.id = 'lobby-return-notice';
-  notice.className = 'signup-nudge';
-  notice.style.margin = 'var(--space-md) var(--space-lg)';
-  notice.innerHTML = `
-    <p class="signup-nudge__text">Host returned to lobby</p>
-    <button class="btn btn-primary btn-block" id="btn-return-lobby">Return to Lobby</button>
-  `;
-
-  // Insert into the visible results screen content area
-  const resultsContent = document.querySelector('#results-screen .game-content');
-  if (resultsContent) {
-    resultsContent.appendChild(notice);
-  } else {
-    document.body.appendChild(notice);
-  }
-
-  document.getElementById('btn-return-lobby').onclick = () => {
-    setIsLeaving(true);
-    try { if (_cleanup) _cleanup(); } catch (_) {}
-    sessionStorage.setItem('oracle_party_returning_from_game', '1');
-    navigateWithFadeReplace('lobby.html');
-  };
+  // ONE LINE ABOVE THE BUTTON THAT ALREADY DOES THIS (owner, 2026-11-03:
+  // "completely botched"). This used to append a whole card with its own
+  // "Return to Lobby" button into the results content — the same action as
+  // "Back to Lobby" right under it — and that content is sized around the
+  // scoreboard, so the card squeezed the scoreboard to nothing and was itself
+  // cut off by the footer. The footer says it now, and the scoreboard is
+  // untouched.
+  const footer = document.querySelector('#results-screen .results-footer');
+  const note = document.createElement('p');
+  note.id = 'lobby-return-notice';
+  note.className = 'results-footer__note';
+  note.textContent = 'The host is back in the lobby';
+  if (footer) footer.prepend(note);
+  else document.body.appendChild(note);
 }
 
 /**
@@ -620,14 +645,15 @@ export async function handlePhaseTransition(phase) {
       state._advancedFrom = null;
       state._advanceInFlight = false;
       state.usedWagers = new Map();
+      state._myWagerByRound = new Map();
       state.disqualifiedQuestions = new Set();
       // Track game play start
       insertGamePlay({
         roomId: state.room.id,
         playerId: state.room.playerId,
         playerName: getDisplayName(),
-        category: state.room.category,
-        subcategory: state.room.subcategory || null,
+        category: playedCategory(),
+        subcategory: playedSubcategory(),
         totalQuestions: state.totalQuestions,
         // Identifies WHICH round this is. The room is reused across Play
         // Again, so without it every round in a room is the same play.
@@ -854,6 +880,23 @@ export function showCountdownScreen() {
     countdownScreen.classList.add('active');
   }
 
+  // A Draft or Random room spins its category wheel first. The host stamped
+  // the countdown that far in the future, so the wheel fills exactly the time
+  // before "3"; a phone that arrives late gets a shorter spin or none.
+  const pick = isSpinRoom(state.room) && !spinsEveryQuestion(state.room) ? validPick(state.room.draftPick) : null;
+  const untilCountdown = -getCountdownElapsed(state.countdownStartedAt, state.serverTimeOffset);
+  if (pick && untilCountdown > 900) {
+    playCategorySpin({
+      overlay: $('#category-spin-overlay'),
+      weights: spinWeights(state.room, state.players),
+      players: isDraftRoom(state.room) ? state.players : [],
+      winner: pick,
+      emojiFor: c => CATEGORY_META[c]?.emoji || '',
+      labelFor: c => CATEGORY_META[c]?.label || c,
+      durationMs: untilCountdown,
+    });
+  }
+
   const steps = ['3', '2', '1', 'GO!'];
   const DELAY_MS = COUNTDOWN_DELAY_MS;  // Brief pause before "3" so everyone sees the countdown screen
   const STEP_MS = COUNTDOWN_STEP_MS;   // Time each number stays on screen
@@ -988,6 +1031,12 @@ export function handleAnswerChange(payload) {
   // fixed below.
   if (state.gamePhase === 'scores_reveal') {
     if (payload.eventType === 'UPDATE' && payload.new) {
+      // ONLY A CHANGE THAT CAN MOVE A SCORE replays the board. Every phone
+      // calls record_round_history at the reveal and it UPDATEs every answer
+      // row; one landing after the scoreboard is up replayed the whole
+      // animation — "adds points, then repeats and does it a second time".
+      const known = state._scoreSigs?.get(String(payload.new.id));
+      if (known && known === answerScoreSig({ ...payload.new })) return;
       updateScores().then(() => {
         setLastScoresRendered(-1);
         showScoresScreen();
@@ -1019,6 +1068,9 @@ export function handleAnswerChange(payload) {
   const event = payload.eventType;
 
   if (event === 'UPDATE' && payload.new) {
+    // An echo of a verdict the host has since changed again: the past arriving
+    // late. Drawing it flipped the toggle back and forth — see beginJudgement.
+    if (staleJudgementEcho(payload.new)) return;
     // Update cached answer object
     const idx = state.currentAnswers.findIndex(a => String(a.id) === String(payload.new.id));
     if (idx !== -1) {

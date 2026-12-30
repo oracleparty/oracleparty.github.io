@@ -19,6 +19,20 @@
     // top of each page's init().
     window.__appBootGuard = setTimeout(function () {
       if (window.__appReady) return;
+      // SELF-REPAIR, ONCE. Right after an update a phone can hold a broken mix
+      // of old and new saved files (2026-10-30: the owner's phone, fine in a
+      // private tab). Throw away the offline copies and the service worker and
+      // reload once before blaming the connection.
+      try {
+        if (!sessionStorage.getItem('op_boot_repair')) {
+          sessionStorage.setItem('op_boot_repair', '1');
+          var jobs = [];
+          if (window.caches) jobs.push(caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); }));
+          if (navigator.serviceWorker) jobs.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); }));
+          Promise.all(jobs).catch(function () {}).then(function () { location.reload(); });
+          return;
+        }
+      } catch (e) { /* storage blocked: fall through to the message */ }
       document.body.style.opacity = '1';
       document.body.innerHTML =
         '<div style="min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px;text-align:center;font-family:system-ui,-apple-system,sans-serif;color:#3a3530;background:#F8F7F4;">' +
@@ -32,7 +46,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;0,9..144,700;0,9..144,800;0,9..144,900;1,9..144,400&family=Plus+Jakarta+Sans:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap">
-  <link rel="stylesheet" href="css/style.css?v=20261029g">
+  <link rel="stylesheet" href="css/style.css?v=20261119b">
 </head>
 <body style="opacity:0">
 
@@ -81,7 +95,7 @@
       </select>
     </div>
 
-    <p class="leaderboard-reset-note" id="lb-scope-note">Ranked among you and your friends.</p>
+    <p class="leaderboard-reset-note" id="lb-scope-note"></p>
 
     <div id="lb-list" class="leaderboard-list">
       <p class="leaderboard-loading">Loading...</p>
@@ -92,15 +106,15 @@
   <!-- Display Name Modal -->
   <div id="display-name-modal" class="modal-overlay">
     <div class="modal">
-      <h2 class="modal__title">Who Goes There?</h2>
+      <h2 class="modal__title">Your name</h2>
       <input type="text" id="display-name-input" class="input" placeholder="Enter your name" aria-label="Display name" maxlength="20" autocomplete="off" spellcheck="false">
       <p id="display-name-error" style="color: var(--color-danger); font-size: var(--text-sm); margin-top: var(--space-sm); min-height: 1.2em;"></p>
       <button class="btn btn-primary btn-block" id="display-name-submit" style="margin-top: var(--space-lg);">Continue</button>
-      <p class="name-modal__account">Have an account? <button type="button" class="name-modal__link" id="display-name-signin">Sign in</button><br>New here? <button type="button" class="name-modal__link" id="display-name-signup">Create an account</button></p>
+      <p class="name-modal__account"><button type="button" class="name-modal__link" id="display-name-signin">Sign in</button> · <button type="button" class="name-modal__link" id="display-name-signup">Create account</button></p>
     </div>
   </div>
 
-  <script type="module" src="js/leaderboard.js?v=20261029g"></script>
+  <script type="module" src="js/leaderboard.js?v=20261119b"></script>
 
 </body>
 </html>

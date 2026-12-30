@@ -6,7 +6,14 @@
 import { createHonkChannel, unsubscribe } from './supabase.js';
 
 // --- State ---
-const honkCounts = {}; // playerId → count (in-memory, resets per session)
+const honkCounts = {}; // playerId → count, kept for the life of the room (see initHonkSystem)
+const HONK_STORE_KEY = 'op_honk_counts';
+let _honkRoomId = null;
+function _saveHonkCounts() {
+  try {
+    sessionStorage.setItem(HONK_STORE_KEY, JSON.stringify({ roomId: _honkRoomId, counts: honkCounts }));
+  } catch { /* nothing to do: the tally still works for this page */ }
+}
 let honkChannel = null;
 let localPlayerId = null;
 
@@ -60,6 +67,7 @@ const _sendPool = [];      // the sender's own honks, played inside the tap
 let _sendNext = 0;
 const _pool = [];          // unlocked <audio> elements, round-robin
 let _poolNext = 0;
+let _poolPending = 0;   // unlocks started and not yet answered
 let _ctx = null;
 let _honkBuffer = null;
 let _honkBufferLoading = null;
@@ -82,24 +90,43 @@ function _loadHonkBuffer() {
     .catch(() => { _honkBufferLoading = null; });
 }
 
+// A twentieth of a second of SILENCE, as a WAV in the page. See below.
+const SILENT_CLIP = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
+
+// THE UNLOCK PLAYS SILENCE, NEVER THE HONK (reported 2026-11-01: "honks as
+// soon as I create a lobby", with no honk sent by anybody). It used to unlock
+// each element by playing honk.mp3 itself with `muted` set, then pausing and
+// unmuting it — which makes the honk recording audible the moment iOS treats
+// `muted` or `pause()` differently from Chromium, and nothing here can measure
+// iOS. A muted honk is still a honk in the pipe. So the element is unlocked on
+// a clip that has no sound in it, and only THEN pointed at honk.mp3: iOS keeps
+// the unlock with the element when its source changes. Now the only way the
+// honk file can play is a honk.
 function _unlockPoolElement() {
-  const el = honkAudio.cloneNode();
-  // `volume` is ignored on iOS (always 1), so silence the unlock with `muted`.
-  el.muted = true;
+  const el = new Audio(SILENT_CLIP);
+  el.muted = true;   // belt and braces: there is nothing to hear anyway
+  _poolPending++;
   const p = el.play();
+  let finished = false;
   const done = () => {
-    try { el.pause(); el.currentTime = 0; } catch { /* nothing to reset */ }
+    if (finished) return;
+    finished = true;
+    _poolPending--;
+    try { el.pause(); } catch { /* nothing to stop */ }
+    el.src = honkAudio.src;
+    el.preload = 'auto';
+    try { el.load(); } catch { /* loads on first play instead */ }
     el.muted = false;
     _pool.push(el);
   };
-  if (p && typeof p.then === 'function') p.then(done).catch(() => { /* still locked; a later tap tries again */ });
+  if (p && typeof p.then === 'function') p.then(done).catch(() => { _poolPending--; /* still locked; a later tap tries again */ });
   else done();
 }
 
 function _unlockAudio() {
-  if (_pool.length < POOL_SIZE) {
-    for (let i = _pool.length; i < POOL_SIZE; i++) _unlockPoolElement();
-  }
+  // Counting the ones still unlocking too: a tap is a touchstart AND a click,
+  // and both used to start a full set while the first set's play() was pending.
+  for (let i = _pool.length + _poolPending; i < POOL_SIZE; i++) _unlockPoolElement();
   const ctx = _audioContext();
   if (!ctx) return;
   if (ctx.state !== 'running') {
@@ -156,21 +183,23 @@ export function setHonkSoundOff(off) {
  * Wire a speaker button that toggles this player's honk sound. The label is a
  * word as well as an icon — a bare glyph is a guess.
  */
+const _soundToggles = new Set();
+function _paintSoundToggle(btn) {
+  btn.textContent = _soundOff ? '🔇' : '🔊';
+  btn.setAttribute('aria-pressed', String(_soundOff));
+  btn.setAttribute('aria-label', _soundOff ? 'Honk sound off — tap to turn on' : 'Honk sound on — tap to turn off');
+  btn.title = _soundOff ? 'Honk sound off' : 'Honk sound on';
+}
 export function attachHonkSoundToggle(btn) {
   if (!btn || btn.dataset.honkSoundWired) return;
   btn.dataset.honkSoundWired = '1';
-  const paint = () => {
-    btn.textContent = _soundOff ? '🔇' : '🔊';
-    btn.setAttribute('aria-pressed', String(_soundOff));
-    btn.setAttribute('aria-label', _soundOff ? 'Honk sound off — tap to turn on' : 'Honk sound on — tap to turn off');
-    btn.title = _soundOff ? 'Honk sound off' : 'Honk sound on';
-  };
-  paint();
+  // The game page carries one per screen header; flipping any repaints all.
+  _soundToggles.add(btn);
+  _paintSoundToggle(btn);
   btn.addEventListener('click', (e) => {
-    // The game's chat bar opens the chat on any click inside it.
     e.stopPropagation();
     setHonkSoundOff(!_soundOff);
-    paint();
+    _soundToggles.forEach(_paintSoundToggle);
   });
 }
 
@@ -277,8 +306,18 @@ function jiggleHonker(fromId) {
  * @param {Function} onCountUpdate - callback(playerId, newCount) for UI updates
  */
 export function initHonkSystem(roomId, playerId, onCountUpdate) {
-  // Reset counts for new game/session
+  // THE COUNTS LIVE AS LONG AS THE ROOM, not the page (owner, 2026-11-02:
+  // "honks count resetting when i start the game"). The lobby and the game are
+  // two pages, so an in-memory tally died at Start Game. It is kept in this
+  // tab's sessionStorage under the room id: the same room carries it over,
+  // a different room starts from nothing. Each phone counts what it heard,
+  // exactly as before.
   for (const key in honkCounts) delete honkCounts[key];
+  _honkRoomId = String(roomId);
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(HONK_STORE_KEY) || 'null');
+    if (saved && saved.roomId === _honkRoomId && saved.counts) Object.assign(honkCounts, saved.counts);
+  } catch { /* storage unavailable: counts start at zero, as they always did */ }
   localPlayerId = String(playerId);
 
   honkChannel = createHonkChannel(roomId);
@@ -288,7 +327,8 @@ export function initHonkSystem(roomId, playerId, onCountUpdate) {
 
       // Update count and UI immediately — no debounce, honk spam is fun
       honkCounts[targetId] = (honkCounts[targetId] || 0) + 1;
-      if (onCountUpdate) onCountUpdate(targetId, honkCounts[targetId]);
+      _saveHonkCounts();
+      if (onCountUpdate) onCountUpdate(targetId, honkCounts[targetId], String(payload.from_id));
 
       // Everyone sees WHO honked, not just the person hit — the count badge
       // already updates on every device, so the room already knows a honk

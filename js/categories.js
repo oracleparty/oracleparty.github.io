@@ -3,6 +3,8 @@
 // Single source of truth for all category/subcategory definitions
 // ============================================
 
+import { spinLabel, spinIcon } from './draft-logic.js';
+
 export const CATEGORY_META = {
   // Hieroglyph key: Gardiner sign list reference
   // Top-level icons chosen for visual impact + thematic accuracy
@@ -122,6 +124,9 @@ export function resolveCategoryLabel(category, subcategoryKey) {
   const meta = CATEGORY_META[category];
   if (!meta) return category;
   if (!subcategoryKey) return meta.label;
+  // Draft and Random are stored as Wild Card options but are their own
+  // things to a player.
+  if (spinLabel(subcategoryKey)) return spinLabel(subcategoryKey);
 
   // Wild-card special options
   if (meta.wildCardOptions) {
@@ -182,6 +187,7 @@ export function resolveSubcategoryIcon(category, subcategoryKey) {
   const meta = CATEGORY_META[category];
   if (!meta) return '?';
   if (!subcategoryKey) return meta.emoji || meta.icon;
+  if (spinIcon(subcategoryKey)) return spinIcon(subcategoryKey);
   // Wild-card special options
   if (meta.wildCardOptions) {
     const opt = meta.wildCardOptions.find(o => o.key === subcategoryKey);

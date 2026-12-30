@@ -1,7 +1,8 @@
-import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY, noteServerFunctions } from './client.js';
-import { logger, reportWriteFailure } from '../logger.js';
+import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY, noteServerFunctions, featureColumnsPresent } from './client.js';
+import { logger, reportWriteFailure, recordFault } from '../logger.js';
 import { STALE_TIMEOUT_MS } from '../constants.js';
 import { notifyConnectionLost, notifyConnectionRestored } from '../utils.js';
+import { clapGameKey } from '../game/clap-logic.js';
 
 // ============================================
 // Player Management
@@ -108,7 +109,7 @@ export async function addPlayer(roomId, displayName, isHost = false, userId = nu
       banned = !!isBanned;
     }
     if (banned) {
-      reportWriteFailure('Join room', error, 'You were removed from this room');
+      reportWriteFailure('Join room', error, 'Kicked by the host');
       return { data: null, error, banned: true };
     }
     reportWriteFailure('Join room', error, "Couldn't join the room — check your connection and try again");
@@ -614,6 +615,49 @@ export async function toggleReady(playerId, isReady) {
   return { error: null };
 }
 
+/**
+ * Does the live database have what Draft and Random need (migration 082)?
+ * Asked once per page and cached, the same way as chaosAvailable(). Answers
+ * no only when a column is definitely missing; see featureColumnsPresent.
+ */
+let _draftAvailable = null;
+export function draftAvailable() {
+  if (!_draftAvailable) {
+    // Two columns, one answer: the move on a seat and the spin's pick on the room.
+    _draftAvailable = featureColumnsPresent([
+      supabase.from('players').select('draft_move').limit(1),
+      supabase.from('rooms').select('draft_pick').limit(1),
+    ]).then(({ ok, why }) => {
+      if (why) recordFault('FeatureCheck', `Draft and Random check: ${why}`, null, 'warn');
+      return ok;
+    });
+  }
+  return _draftAvailable;
+}
+
+/**
+ * Save this seat's draft move ("want:science", "ban:history") or clear it
+ * (null). Reports three answers, like toggleReady: ok, a real error (already
+ * shown to the player), or `missing` when the seat is not in the room.
+ */
+export async function setDraftMove(playerId, move) {
+  const { data, error } = await supabase
+    .from('players')
+    .update({ draft_move: move })
+    .eq('id', playerId)
+    .select('id');
+
+  if (error) {
+    reportWriteFailure('Draft move', error, "Couldn't save your draft move");
+    return { error };
+  }
+  if (!data || data.length === 0) {
+    logger.warn('Supabase', 'setDraftMove matched no row — this seat is not in the room', { playerId });
+    return { error: null, missing: true };
+  }
+  return { error: null };
+}
+
 // ============================================
 // Realtime Subscriptions
 // ============================================
@@ -860,6 +904,41 @@ export async function submitAnswerViaServer({ roomId, playerId, questionNumber, 
 }
 
 /**
+ * Keep what this player has TYPED, unsubmitted, on the server (migration 081).
+ *
+ * If their real answer never arrives in time — a slow link, a send that lands
+ * after the deadline — the blank fill uses this instead of a blank. It is a
+ * draft: it lives in its own table, so it does not lock the bet or show the
+ * player as answered.
+ *
+ * Background chatter, so it never toasts (CLAUDE.md #4: a toast per dropped
+ * request is noise). Not installed is remembered and never asked again.
+ * Returns 'saved', the server's reason for refusing, 'unavailable', or null on
+ * a failed request.
+ */
+let _draftsUnavailable = false;
+export async function saveDraftOnServer({ roomId, playerId, questionNumber, answer, wager }) {
+  if (_draftsUnavailable) return 'unavailable';
+  const { data, error } = await supabase.rpc('op_save_draft', {
+    p_room_id: roomId,
+    p_player_id: playerId,
+    p_question_number: questionNumber,
+    p_answer: answer ?? '',
+    p_wager: wager ?? null,
+  });
+  if (error) {
+    if (functionMissing(error)) {
+      _draftsUnavailable = true;
+      logger.debug('Supabase', 'op_save_draft not installed (migration 081); drafts are off');
+      return 'unavailable';
+    }
+    logger.warn('Supabase', 'draft not saved', error);
+    return null;
+  }
+  return typeof data === 'string' ? data : (Array.isArray(data) ? data[0] : data) ?? null;
+}
+
+/**
  * Give a zero to everyone in the room who never answered this question.
  *
  * ANY client may call this and it is idempotent, which is the point: the round
@@ -912,7 +991,9 @@ export async function insertBlankAnswers(rows) {
     wager: r.wager,
     submittedAnswer: '',
     isCorrect: false,
-    scoreEarned: 0
+    // 0 everywhere but the final round, where a blank under a locked bet
+    // loses it (owner, 2026-11-02).
+    scoreEarned: r.scoreEarned ?? 0
   })), 'insertBlankAnswers');
 }
 
@@ -1325,7 +1406,12 @@ export async function fetchClaps(roomId, gameKey) {
     .from('answer_claps')
     .select('id,answer_id,question_number,voter_player_id,clapped_player_id')
     .eq('room_id', roomId)
-    .eq('game_key', gameKey);
+    // The server files a clap under `countdown_started_at::text` — Postgres's
+    // own spelling of the moment, never the ISO string this phone holds. An
+    // exact match on the phone's string found nothing, ever, on the live
+    // database; see clapGameKey. Both spellings are asked for, so a server
+    // that ever stores the other form is still found.
+    .in('game_key', [...new Set([clapGameKey(gameKey), String(gameKey)])]);
   if (error) {
     // NULL, NOT []. A missing table is this feature being UNAVAILABLE and an
     // empty one is nobody having clapped yet, and this project has a whole

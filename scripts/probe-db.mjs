@@ -103,6 +103,17 @@ console.log('='.repeat(70));
 // that number being high is the database; the total being high while it stays
 // low is the network.
 // ============================================
+// ============================================
+// ARE DRAFT AND RANDOM OFFERED? The exact two reads draftAvailable() makes
+// (js/db/players.js); both must succeed or the host never sees the buttons.
+// Added 2026-11-18: the owner reported the buttons missing on Choose Category.
+// ============================================
+console.log('\n--- DRAFT AND RANDOM: the two reads that decide whether hosts see them ---');
+for (const [path, label] of [['players?select=draft_move&limit=1', 'players.draft_move'], ['rooms?select=draft_pick&limit=1', 'rooms.draft_pick']]) {
+  const r = await req(path);
+  console.log(`  ${label.padEnd(20)} HTTP ${r.status}  ${r.status === 200 ? 'ok — offered' : 'FAILS — Draft and Random are hidden: ' + (r.body || '').slice(0, 200)}`);
+}
+
 console.log('\n--- HOW FAST IS THE LIVE DATABASE RIGHT NOW? (from a GitHub runner) ---');
 {
   const summarise = ms => {
@@ -605,6 +616,8 @@ if (fb.status === 200) {
 const RPC_PROBES = [
   // no arguments, and read-only, so this one really is called
   ['get_category_play_counts', null],
+  // Migration 078 — no arguments, read-only, so it really is called.
+  ['get_topic_sizes', null],
   ['get_mastery_counts', { p_user_id: NOT_A_UUID }],
   ['record_question_outcome', { p_question_id: NOT_A_UUID, p_is_correct: true, p_overridden: false }],
   ['increment_questions_answered', { p_room_id: NOT_A_UUID, p_player_id: NOT_A_UUID }],
@@ -867,6 +880,9 @@ const CONSEQUENCES = [
   { object: 'get_category_play_counts', kind: 'rpc',
     fix: 'run migrations/021_play_count_access.sql',
     breaks: ['every category shows 0 plays on the host screen'] },
+  { object: 'get_topic_sizes', kind: 'rpc',
+    fix: 'run migrations/078_topic_sizes.sql',
+    breaks: ['title goals stay at the number saved with each word instead of following the topic size (works, just not live)'] },
   // Deliberately listed even though it is harmless: an entry saying "this is
   // missing and it does not matter" is worth more than silence, which reads
   // the same as "not checked".
@@ -1048,7 +1064,10 @@ const REQUIRED = {
   // every schema-drift bug in CLAUDE.md #3.
   players: ['id', 'room_id', 'display_name', 'is_host', 'is_cohost', 'score',
             'last_seen_at', 'disconnected_at', 'joined_at', 'user_id',
-            'avatar_color', 'avatar_emoji', 'title', 'is_ready', 'is_bot', 'score'],
+            'avatar_color', 'avatar_emoji', 'title', 'is_ready', 'is_bot', 'score',
+            // Migration 082 — Draft and Random. Missing reads as a missing feature,
+            // not a fault: draftAvailable() hides Draft from the host.
+            'draft_move'],
   rooms:   ['id', 'code', 'host_name', 'category', 'subcategory', 'status', 'used_question_ids',
             'game_phase', 'current_question', 'question_ids', 'question_started_at',
             'countdown_started_at', 'questions_per_game', 'question_timer',
@@ -1058,7 +1077,10 @@ const REQUIRED = {
             'room_scores',
             // Migration 075 — Chaos mode. Missing reads as a missing feature,
             // not a fault: chaosAvailable() hides the host's switch.
-            'chaos'],
+            'chaos',
+            // Migration 082 — the spin's pick for Draft and Random rooms. Missing
+            // hides both from the host (draftAvailable()), like draft_move.
+            'draft_pick'],
   answers: ['id', 'room_id', 'player_id', 'question_number', 'question_id',
             'wager', 'submitted_answer', 'is_correct', 'auto_correct', 'score_earned',
             // Migration 043 — the marker that makes recording a round
@@ -1539,4 +1561,28 @@ try {
   }
 } catch (err) {
   console.log(`  (could not check answers: ${err.message})`);
+}
+
+// ============================================
+// WHICH TITLE WORDS ARE WRITTEN LIVE?
+//
+// Asked 2026-11-01: the owner could not remember whether the Science words
+// SQL had been run. title_words is readable by visitors, so this answers it
+// from the live table rather than from anybody's memory. Read-only.
+// ============================================
+console.log('\n--- TITLE WORDS WRITTEN ON THE LIVE DATABASE ---');
+try {
+  const r = await req('title_words?select=category,subcategory,tier,word,is_placeholder&order=category,subcategory,tier');
+  if (r.status !== 200) {
+    console.log(`  (could not read title_words: HTTP ${r.status})`);
+  } else {
+    const rows = JSON.parse(r.body || '[]');
+    const real = rows.filter(w => !w.is_placeholder);
+    console.log(`  ${rows.length} rows: ${real.length} written, ${rows.length - real.length} placeholder`);
+    const sci = rows.filter(w => w.category === 'science');
+    console.log(`  Science (${sci.length}):`);
+    for (const w of sci) console.log(`     ${String(w.subcategory || '(subject)').padEnd(12)} ${String(w.tier).padEnd(10)} ${w.word}${w.is_placeholder ? '  [placeholder]' : ''}`);
+  }
+} catch (err) {
+  console.log(`  (could not check title words: ${err.message})`);
 }

@@ -40,13 +40,13 @@ import {
   fetchClaps, recordClapsOnServer,
 } from '../supabase.js';
 import { favouriteAnswers } from './clap-logic.js';
-import { getDisplayName, getCurrentUser, showSignUpModal, getVoterId } from '../auth.js';
-import { evaluateUnlocks, hasReachedApprentice, planCelebration } from '../titles.js';
+import { getDisplayName, getCurrentUser, getVoterId } from '../auth.js';
+import { evaluateUnlocks, hasEarnedARank, planCelebration, titleWordsHtml } from '../titles.js';
 import { loadTitleWords } from '../title-content.js';
 import { showCelebration } from '../celebration.js';
 import { CATEGORY_META } from '../categories.js';
 import { sendHonk, getHonkCount, setHonkMuted } from '../honk.js';
-import { computeScoresFromAnswers, tallyDifficultyVotes, modalDifficulty, pickWeightedDifficulty, allowedDifficulties, answersForCurrentGame } from './scoring-helpers.js';
+import { computeScoresFromAnswers, tallyDifficultyVotes, modalDifficulty, pickWeightedDifficulty, allowedDifficulties, answersForCurrentGame, answerScoreSig } from './scoring-helpers.js';
 import { getServerTimeLeft as _getServerTimeLeft } from './timer-helpers.js';
 import { screenStillFits } from './phase-order.js';
 import { showPodium } from './podium.js';
@@ -59,10 +59,14 @@ import {
   showScreen,
   _qbFeedback,
   beginRoundClock,
+  judgementBusy, beginJudgement, endJudgement,
+  trackOwnAdvance,
+  playedCategory, playedSubcategory, subjectOfQuestion,
 } from './state.js';
 import { repositionChatBar, showChatBar, hideChatBar, closeChatDrawer } from './chat.js';
 import { showHostSettingsGear } from './host.js';
 import { lockBotFinalWagers, getHumans } from './bots.js';
+import { reconcileUsedWagers } from './question.js';
 
 // Forward references — registered by init.js to avoid circular imports
 let _cleanup = null;
@@ -199,7 +203,7 @@ export async function showScoresScreen() {
                        delta < 0 ? 'score-anim-row__delta--negative' :
                        'score-anim-row__delta--zero';
     const avatarHtml = renderAvatar({ displayName: p.display_name, avatarColor: p.avatar_color, avatarEmoji: p.avatar_emoji });
-    const titleHtml = p.title ? `<span class="player-title">${escapeHtml(p.title)}</span>` : '';
+    const titleHtml = p.title ? `<span class="player-title" data-title="${escapeHtml(p.title)}">${titleWordsHtml(p.title)}</span>` : '';
 
     const isMe = String(p.id) === String(state.room.playerId);
     const honks = getHonkCount(p.id);
@@ -521,6 +525,7 @@ export function showFinalWagerScreen() {
   const sameWagerScreen = state._renderedFinalWager === true;
   state._renderedFinalWager = true;
   if (!state.finalWagerLocked && !sameWagerScreen) state.finalWagerSelected = false;
+  if (!sameWagerScreen) _fwWagers = {};
 
   $('#fw-category').textContent = getCategoryLabel();
   $('#fw-current-score').textContent = state.scores[state.room.playerId] || 0;
@@ -795,6 +800,7 @@ async function lockInFinalWager() {
   // Host/co-host: now show the reveal button (was hidden until wager locked)
   if (canControlGame()) {
     $('#btn-fw-reveal').classList.remove('hidden');
+    refreshFwRevealGate();
   }
 
   // Submit placeholder so others see the wager via Realtime.
@@ -857,8 +863,51 @@ async function lockInFinalWager() {
   }], 'lockInFinalWager');
 }
 
+// WHO HAS LOCKED A FINAL WAGER, as last read. The Reveal Question gate reads it.
+let _fwWagers = {};
+let _fwGateTimer = null;
+
+/**
+ * May the final question be revealed yet? (owner, 2026-11-03: the host
+ * revealed "before I had even placed a wager".) Yes once every player in the
+ * room has locked a bet, OR the 20-second wager clock has run out — a phone
+ * that is asleep never locks, and the room must not wait on it for ever.
+ */
+function fwRevealGate() {
+  // AND every person has VOTED on the difficulty (owner, same day: "bet and
+  // vote"). A bot cannot vote, so it only has to bet. Votes are broadcast, so a
+  // vote this phone never heard keeps the gate shut until the clock ends — the
+  // same fallback a sleeping phone gets.
+  const me = String(state.room?.playerId);
+  const votes = state.difficultyVotes || {};
+  // PEOPLE ONLY (owner, 2026-11-03: "it shouldn't count the bot"). The bot
+  // locks its wager the instant the screen opens, so counting it only padded
+  // the number — "2/3" with one person still choosing read as nearly done.
+  const people = state.players.filter(p => !p.is_bot);
+  const total = people.length;
+  const done = people.filter(p => {
+    const bet = _fwWagers[String(p.id)] !== undefined || (String(p.id) === me && state.finalWagerLocked);
+    const voted = !!votes[String(p.id)] || !!votes[p.id];
+    return bet && voted;
+  }).length;
+  const left = _getServerTimeLeft(state.questionStartedAt, state.serverTimeOffset, FINAL_WAGER_TIMER_SECONDS);
+  return { ready: done >= total || left <= 0, locked: done, total, left };
+}
+
+/** Paint the Reveal Question button from the gate; re-check when the clock ends. */
+export function refreshFwRevealGate() {
+  const btn = $('#btn-fw-reveal');
+  if (!btn || btn.classList.contains('hidden')) return;
+  const { ready, locked, total, left } = fwRevealGate();
+  btn.disabled = !ready;
+  btn.textContent = ready ? 'Reveal Question' : `Waiting for bets and votes (${locked}/${total})`;
+  clearTimeout(_fwGateTimer);
+  if (!ready) _fwGateTimer = setTimeout(refreshFwRevealGate, Math.max(250, left * 1000 + 150));
+}
+
 function renderFinalWagerPlayers(lockedWagers) {
   const wagers = lockedWagers || {};
+  if (lockedWagers) _fwWagers = { ...lockedWagers };
   const sorted = [...state.players].sort((a, b) =>
     (state.scores[b.id] || 0) - (state.scores[a.id] || 0)
   );
@@ -868,7 +917,7 @@ function renderFinalWagerPlayers(lockedWagers) {
     // ALWAYS a second line, as in the lobby: "Guest" for a player with no
     // title, and a blank that still holds the height for a bot. A row without
     // one stood 10px shorter than the rest (the layout sweep, 2026-10-27).
-    const titleHtml = `<span class="player-title">${p.is_bot ? '&nbsp;' : escapeHtml(p.title || 'Guest')}</span>`;
+    const titleHtml = (p.is_bot ? '<span class="player-title">&nbsp;</span>' : `<span class="player-title" data-title="${escapeHtml(p.title || 'Guest')}">${titleWordsHtml(p.title || 'Guest')}</span>`);
     const score = state.scores[p.id] || 0;
     const wagerVal = wagers[String(p.id)];
     const wagerDisplay = wagerVal !== undefined
@@ -906,6 +955,7 @@ function renderFinalWagerPlayers(lockedWagers) {
       if (btn) sendHonk(btn.dataset.honkTarget);
     });
   }
+  refreshFwRevealGate();
 }
 
 export async function updateFinalWagerPlayerList() {
@@ -922,6 +972,7 @@ export async function updateFinalWagerPlayerList() {
 function _renderInlineDvTally() {
   const screen = document.getElementById('final-wager-screen');
   if (!screen) return;
+  refreshFwRevealGate();   // a vote can be the last thing the gate waits on
   const groups = { easy: [], medium: [], hard: [] };
   for (const [pid, diff] of Object.entries(state.difficultyVotes || {})) {
     if (groups[diff]) groups[diff].push(pid);
@@ -948,6 +999,9 @@ export async function handleRevealFinalQuestion() {
   // second controller alike, and it is set BEFORE the first await so two taps
   // in the same turn cannot both get past it.
   if (_revealHeldBy) return;
+  // NOT BEFORE EVERYBODY HAS BET (or the clock has run out). The button is
+  // greyed until then; this refuses a tap that beat the repaint.
+  if (!fwRevealGate().ready) { refreshFwRevealGate(); return; }
   _revealHeldBy = String(state.room.playerId);
   // Off the screen immediately, which is also the only feedback the press has
   // ever given: the animation takes a beat to appear and the button sat there
@@ -989,7 +1043,9 @@ export async function handleRevealFinalQuestion() {
   // difficulty match and never the round.
   const usedIds = state.questions.map(q => q.id);
   const swap = fetchQuestionByDifficulty(
-    state.room.category, winner, usedIds, state.room.subcategory || null
+    // In an every-question game the swap stays inside the subject this
+    // question was drawn for.
+    subjectOfQuestion(state.questions[state.totalQuestions]) || playedCategory(), winner, usedIds, playedSubcategory()
   ).catch(() => null);
 
   // Broadcast the slot-machine reveal to all clients via the existing vote
@@ -1068,7 +1124,11 @@ export async function handleRevealFinalQuestion() {
   const questionIds = state.questions.map(qn => qn.id);
   // CHAINED, SO THE ORDER HOLDS — but not awaited before the screen, because
   // this phone already knows everything it needs to draw one. See below.
-  const roomWrite = (async () => {
+  // TRACKED as an advance the room has not heard yet: a room read taken
+  // meanwhile still names the final wager and the OLD list, and believing it
+  // would put this phone back on a question the room has swapped away
+  // (trackOwnAdvance in state.js).
+  const roomWrite = trackOwnAdvance((async () => {
     // ONE TRIP WHEN THE SERVER CAN (migration 073): the list and the phase in a
     // single call, in the same order. On a slow link the second write used to
     // start only once the first came back, which was the whole wait between
@@ -1084,7 +1144,7 @@ export async function handleRevealFinalQuestion() {
         current_question: state.totalQuestions,
       });
     }
-  })();
+  })());
   // The clock stamp — and ONLY the clock stamp — waits for those writes.
   // op_start_clock checks the phase it is given against the ROOM's, so a stamp
   // sent before the phase lands is refused however long we wait; gating it here
@@ -1275,15 +1335,21 @@ export function showScoreEditSheet() {
   sheet.classList.add('active');
 }
 
-async function openScoreEditQuestion(questionNumber) {
+async function openScoreEditQuestion(questionNumber, { refresh = false } = {}) {
   const listEl = $('#score-edit-question-list');
   const answersEl = $('#score-edit-answers');
 
   listEl.style.display = 'none';
   answersEl.style.display = '';
-  answersEl.innerHTML = '<p style="text-align:center; color: var(--color-text-muted);">Loading...</p>';
+  // A REFRESH after a change keeps the rows on screen while it re-reads. It
+  // used to blank them to "Loading..." — seconds of a sheet with nothing on it,
+  // right after the host had tapped, on a slow link.
+  if (!refresh) answersEl.innerHTML = '<p style="text-align:center; color: var(--color-text-muted);">Loading...</p>';
 
   const answers = currentGameAnswers(await fetchAnswersForQuestion(state.room.id, questionNumber));
+  // The host may have opened another question while this one was loading.
+  if (refresh && answersEl.dataset.questionNumber !== String(questionNumber)) return;
+  answersEl.dataset.questionNumber = String(questionNumber);
   const q = state.questions[questionNumber];
 
   answersEl.innerHTML = `
@@ -1341,6 +1407,13 @@ async function openScoreEditQuestion(questionNumber) {
     const answer = answers.find(a => String(a.id) === String(answerId));
     if (!answer) return;
     if (state.disqualifiedQuestions?.has(qNum)) return;
+    // ONE WRITE AT A TIME PER ANSWER — the reported flip-flop (2026-11-01).
+    // This toggle did not move until the write AND two whole re-reads had come
+    // back, so on a slow link the host tapped again; the second tap read the
+    // verdict the first had already flipped, flipped it back, and announced
+    // that too. The toggle now moves on the tap and ignores taps until the
+    // write has answered.
+    if (judgementBusy(answerId)) return;
 
     const newCorrect = !answer.is_correct;
     const isFinal = qNum >= state.totalQuestions;
@@ -1353,17 +1426,25 @@ async function openScoreEditQuestion(questionNumber) {
     const prevScore = answer.score_earned;
     answer.is_correct = newCorrect;
     answer.score_earned = newScore;
+    paintEditRow(toggle, newCorrect);
 
-    const served = await setJudgementOnServer(answerId, newCorrect, state.room?.playerId);
-    // ONLY WHEN THE FUNCTION IS ABSENT. Migration 049 revoked UPDATE on
-    // `answers`, so a direct write after a REAL failure matches zero rows and
-    // reports success — the host sees the flip and no other score moves.
-    if (!served.ok && served.unavailable) {
-      await updateAnswerJudgment(answerId, newCorrect, newScore);
-    } else if (!served.ok) {
+    beginJudgement(answerId, newCorrect);
+    let served;
+    try {
+      served = await setJudgementOnServer(answerId, newCorrect, state.room?.playerId);
+      // ONLY WHEN THE FUNCTION IS ABSENT. Migration 049 revoked UPDATE on
+      // `answers`, so a direct write after a REAL failure matches zero rows and
+      // reports success — the host sees the flip and no other score moves.
+      if (!served.ok && served.unavailable) {
+        await updateAnswerJudgment(answerId, newCorrect, newScore);
+      }
+    } finally {
+      endJudgement(answerId, served && (served.ok || served.unavailable) ? newCorrect : prevCorrect);
+    }
+    if (!served.ok && !served.unavailable) {
       answer.is_correct = prevCorrect;
       answer.score_earned = prevScore;
-      openScoreEditQuestion(qNum);
+      paintEditRow(toggle, !!prevCorrect);
       showToast("Couldn't change that judgement — try again", 'error');
       // RETURN. Everything below writes the change onward — amendQuestionHistory
       // rewrites the player's PERMANENT record, and the chat line announces it
@@ -1377,16 +1458,43 @@ async function openScoreEditQuestion(questionNumber) {
       amendQuestionHistory(player.user_id, answer.question_id, newCorrect, state.room.id);
     }
 
+    // THE CHANGE, NOT THE NEW SCORE (owner's call, 2026-11-01). It printed the
+    // round's new score, so marking somebody wrong on a 5 read "(+0 points)"
+    // when they had just lost 5 — and a final-round flip from +20 to -20 read
+    // "-20" for a swing of 40.
+    sendMessage(state.room.id, 'System',
+      `Host changed Q${qNum + 1}: ${playerName} marked ${newCorrect ? 'correct' : 'incorrect'} (${judgementDeltaText(newScore - (prevScore || 0))})`
+    ).catch(err => logger.warn('Game', 'could not announce a verdict change', err));
+
     await updateScores();
-    openScoreEditQuestion(qNum);
     setLastScoresRendered(-1);
     showScoresScreen();
-
-    const sign = newScore >= 0 ? '+' : '';
-    await sendMessage(state.room.id, 'System',
-      `Host changed Q${qNum + 1}: ${playerName} marked ${newCorrect ? 'correct' : 'incorrect'} (${sign}${newScore} points)`
-    );
+    openScoreEditQuestion(qNum, { refresh: true });
   };
+}
+
+/** Paint one Edit Scores row as right or wrong, the moment the host taps it. */
+function paintEditRow(toggle, correct) {
+  toggle.classList.toggle('answer-toggle--correct', correct);
+  toggle.classList.toggle('answer-toggle--incorrect', !correct);
+  const row = toggle.closest('.answer-row');
+  const wager = row?.querySelector('.answer-row__wager');
+  if (wager) {
+    wager.classList.toggle('answer-row__wager--correct', correct);
+    wager.classList.toggle('answer-row__wager--incorrect', !correct);
+  }
+  const text = row?.querySelector('.answer-row__answer');
+  if (text) {
+    text.classList.toggle('answer-row__answer--correct', correct);
+    text.classList.toggle('answer-row__answer--incorrect', !correct);
+  }
+}
+
+/** "+5 points", "−5 points", "no change" — a real minus sign, not a hyphen. */
+export function judgementDeltaText(delta) {
+  if (!delta) return 'no change in points';
+  const n = Math.abs(delta);
+  return `${delta > 0 ? '+' : '\u2212'}${n} point${n === 1 ? '' : 's'}`;
 }
 
 // ============================================
@@ -1509,7 +1617,10 @@ function renderFavouriteAnswers(allAnswers) {
     if (!answer) return null;
     const player = state.players.find(p => String(p.id) === String(answer.player_id));
     return {
-      question: getQuestionText(e.questionNumber) || '',
+      // getQuestionText takes the QUESTION, not its number. Passing the number
+      // read a field off an integer and every card's question line came out
+      // empty — the owner's photo, "8 / Roman 👏1" with nothing above it.
+      question: (state.questions[e.questionNumber] && getQuestionText(state.questions[e.questionNumber])) || '',
       answer: (answer.submitted_answer || '').trim(),
       who: player?.display_name || 'Someone',
       claps: e.claps,
@@ -1569,7 +1680,7 @@ async function recordFinishedGame(allAnswers) {
     const authUser = getCurrentUser();
     if (authUser) {
       const uid = authUser.user.id;
-      const cat = state.room.category;
+      const cat = playedCategory();
       const myAnswers = allAnswers.filter(a => String(a.player_id) === String(state.room.playerId));
       // Exclude disqualified questions from stats
       const validAnswers = myAnswers.filter(a => !state.disqualifiedQuestions.has(a.question_number));
@@ -1582,7 +1693,7 @@ async function recordFinishedGame(allAnswers) {
       const humans = getHumans(state.players);
       const sortedForPlacement = [...humans].sort((a, b) => (state.scores[b.id] || 0) - (state.scores[a.id] || 0));
       const placement = sortedForPlacement.findIndex(p => String(p.id) === String(state.room.playerId)) + 1;
-      const sub = state.room.subcategory || null;
+      const sub = playedSubcategory();
       // Fire-and-forget — don't block results rendering
       insertGameHistoryEntry({
         userId: uid, roomId: state.room.id, category: cat,
@@ -1608,8 +1719,8 @@ async function recordFinishedGame(allAnswers) {
         for (const u of newUnlocks) {
           await upsertTitleUnlock(uid, u.wordId, u.level);
         }
-        // Check if Title Builder should unlock (first Apprentice)
-        if (!authUser.profile.title_builder_unlocked && hasReachedApprentice(freshStats)) {
+        // Check if Title Builder should unlock (first rank: Caveman)
+        if (!authUser.profile.title_builder_unlocked && hasEarnedARank(freshStats)) {
           await supabase.from('profiles').update({ title_builder_unlocked: true }).eq('user_id', uid);
         }
         // Show it. This was a console.debug for as long as the title system has
@@ -1617,6 +1728,10 @@ async function recordFinishedGame(allAnswers) {
         // moment it was earned.
         if (newUnlocks.length > 0) {
           logger.debug('Titles', 'New unlocks', newUnlocks.map(u => u.word + ' L' + u.level));
+          // NOT OVER THE PODIUM (owner, 2026-11-02: "the achievement popped up
+          // during the trophy animation screen, blocking that"). The podium is
+          // the moment the game ends; the reward waits until it is tapped away.
+          await (state._podiumDone || Promise.resolve());
           showCelebration(planCelebration(newUnlocks));
         }
       }).catch(err => logger.warn('Titles', 'Evaluation failed', err));
@@ -1630,6 +1745,12 @@ export async function showResultsScreen() {
     state.timerId = null;
   }
   state.onRevealScreen = false;
+  // WIRED BEFORE THE READ BELOW, so nothing that read or the rendering after
+  // it does can leave them unwired. Insurance found while chasing "Back to
+  // Lobby does nothing" (2026-11-01) — not shown to be that report's cause.
+  $('#btn-play-again').onclick = handlePlayAgain;
+  $('#btn-quit-game').onclick = handleQuitGame;
+  $('#btn-review-questions').onclick = handleReviewQuestions;
 
   // The host review comes WITH us to results. It lived only on the final
   // round's reveal, which lasts as long as it takes the host to tap on —
@@ -1720,7 +1841,7 @@ export async function showResultsScreen() {
     state._podiumFor = podiumKey;
     state._podiumRunning = true;
     hideChatBar();
-    showPodium({ sorted, scores: state.scores, allAnswers }).then(() => {
+    state._podiumDone = showPodium({ sorted, scores: state.scores, allAnswers }).then(() => {
       state._podiumRunning = false;
       if (state.gamePhase === 'results') goToScoreboard();
     });
@@ -1784,135 +1905,42 @@ export async function showResultsScreen() {
     }
   }
 
-  // Guest sign-up nudges — personalized with actual session data
+  // A guest's games are counted for their profile page. The sign-up prompts
+  // that used to follow here were removed (owner, 2026-11-19: no AI-written
+  // sales lines in the game).
   if (!getCurrentUser() && !state._guestNudgeProcessed) {
     state._guestNudgeProcessed = true;
-
     const count = parseInt(localStorage.getItem('oracle_party_guest_games') || '0');
     localStorage.setItem('oracle_party_guest_games', String(count + 1));
-    const gamesPlayed = count + 1;
-    const resultsList = $('#results-list');
-
-    // Compute personalized stats for the nudge
-    const guestAnswers = allAnswers.filter(a => String(a.player_id) === String(state.room.playerId));
-    const guestCorrect = guestAnswers.filter(a => a.is_correct).length;
-    const guestTotal = guestAnswers.length;
-    const guestAccuracy = guestTotal > 0 ? Math.round((guestCorrect / guestTotal) * 100) : 0;
-    const guestScore = state.scores[state.room.playerId] || 0;
-    const categoryLabel = CATEGORY_META[state.room.category]?.label || state.room.category;
-    const isWinner = sorted[0] && String(sorted[0].id) === String(state.room.playerId);
-
-    // Rotating perks — pick a different benefit each nudge
-    const personalizedPerk = {
-      text: `Your stats from this game will be lost.`,
-      stats: `${gamesPlayed} games played \u00B7 ${guestScore} points \u00B7 ${guestAccuracy}% accuracy in ${escapeHtml(categoryLabel)}`,
-      isPersonalized: true
-    };
-    const genericPerks = [
-      { text: 'Unlock OLED Black mode and more themes.' },
-      { text: 'Save your stats and earn Oracle titles.' },
-      { text: 'Add friends and see who\u2019s online.' },
-      { text: 'Track your mastery across thousands of questions.' },
-      { text: 'Customize your avatar with colors and emoji.' },
-      { text: 'Compete on leaderboards.' }
-    ];
-    function pickPerk() {
-      const lastPerk = sessionStorage.getItem('oracle_party_last_nudge_perk') || '';
-      const nudgeCount = parseInt(sessionStorage.getItem('oracle_party_nudge_count') || '0');
-      sessionStorage.setItem('oracle_party_nudge_count', String(nudgeCount + 1));
-      // Guarantee personalized stats perk in first 3 nudges
-      if (nudgeCount < 3 && nudgeCount === 0) {
-        sessionStorage.setItem('oracle_party_last_nudge_perk', 'personalized');
-        return personalizedPerk;
-      }
-      // Pick from generic pool, avoid repeating last shown
-      const pool = genericPerks.filter(p => p.text !== lastPerk);
-      const pick = pool[Math.floor(Math.random() * pool.length)];
-      sessionStorage.setItem('oracle_party_last_nudge_perk', pick.text);
-      return pick;
-    }
-
-    // Winner nudge — highest conversion moment (guest just won!)
-    if (isWinner && !sessionStorage.getItem('oracle_party_winner_nudge_shown')) {
-      sessionStorage.setItem('oracle_party_winner_nudge_shown', '1');
-      const nudge = document.createElement('div');
-      nudge.className = 'signup-nudge';
-      nudge.innerHTML = `
-        <p class="signup-nudge__text">\u{1F3C6} You won! Save your victory.</p>
-        <p class="signup-nudge__stats">${guestScore} points \u00B7 ${guestAccuracy}% accuracy in ${escapeHtml(categoryLabel)}</p>
-        <button class="btn btn-primary btn-block" id="nudge-signup-win">Create Account</button>
-        <button class="signup-nudge__dismiss" id="nudge-dismiss-win">Maybe later</button>
-      `;
-      resultsList.parentNode.insertBefore(nudge, resultsList.nextSibling);
-      $('#nudge-signup-win').onclick = async () => { await showSignUpModal(); if (getCurrentUser()) window.location.reload(); };
-      $('#nudge-dismiss-win').onclick = () => nudge.remove();
-    }
-    // First-game nudge (once per session — personalized stats, strongest hook)
-    else if (!sessionStorage.getItem('oracle_party_signup_nudge_shown')) {
-      sessionStorage.setItem('oracle_party_signup_nudge_shown', '1');
-      const perk = pickPerk();
-      const nudge = document.createElement('div');
-      nudge.className = 'signup-nudge';
-      nudge.innerHTML = `
-        <p class="signup-nudge__text">${perk.text}</p>
-        ${perk.stats ? `<p class="signup-nudge__stats">${perk.stats}</p>` : ''}
-        <button class="btn btn-primary btn-block" id="nudge-signup">Create Account</button>
-        <button class="signup-nudge__dismiss" id="nudge-dismiss">Maybe later</button>
-      `;
-      resultsList.parentNode.insertBefore(nudge, resultsList.nextSibling);
-      $('#nudge-signup').onclick = async () => { await showSignUpModal(); if (getCurrentUser()) window.location.reload(); };
-      $('#nudge-dismiss').onclick = () => nudge.remove();
-    }
-    // Subsequent nudges (rotating perks)
-    else if (gamesPlayed >= 3 && !localStorage.getItem('oracle_party_3game_nudge_dismissed')) {
-      const perk = pickPerk();
-      const nudge = document.createElement('div');
-      nudge.className = 'signup-nudge';
-      nudge.innerHTML = `
-        <p class="signup-nudge__text">${perk.text}</p>
-        ${perk.stats ? `<p class="signup-nudge__stats">${perk.stats}</p>` : ''}
-        <button class="btn btn-primary btn-block" id="nudge-signup-3">Create Account</button>
-        <button class="signup-nudge__dismiss" id="nudge-dismiss-3">Maybe later</button>
-      `;
-      resultsList.parentNode.insertBefore(nudge, resultsList.nextSibling);
-      $('#nudge-signup-3').onclick = async () => { await showSignUpModal(); if (getCurrentUser()) window.location.reload(); };
-      $('#nudge-dismiss-3').onclick = () => { nudge.remove(); localStorage.setItem('oracle_party_3game_nudge_dismissed', '1'); };
-    }
   }
 }
 
+let _returningToLobby = false;
+
+/**
+ * BACK TO LOBBY GOES AT ONCE (owner, 2026-11-01: "It takes 8 seconds to return
+ * to lobby??!" — and the report before it, "after the game I couldn't get back
+ * in for another round", from the host: the tap did nothing at all).
+ *
+ * The host's tap used to reset the room — clear the answers, the question
+ * list, the clocks, the status, then the phase — AWAITING all of it in silence
+ * before the page moved, with no deadline. On the slow database the last two
+ * playtests measured, that is seconds of a dead button, and a request that
+ * never answers was a button that never worked.
+ *
+ * The phone now leaves on the tap, for everybody, and the HOST's lobby does
+ * the reset on arrival (lobby.js, "the host came back before the room did").
+ * The lobby is a page that stays open, so nothing is lost by moving the work
+ * there; the game page was about to be unloaded, which cancels requests in
+ * flight anyway.
+ */
 export async function handlePlayAgain() {
+  if (_returningToLobby) return;
+  _returningToLobby = true;
+  const btn = $('#btn-play-again');
+  if (btn) { btn.disabled = true; btn.textContent = 'Returning\u2026'; }
   setIsLeaving(true); // Player stays in room — prevent handleUnload from removing
   try { if (_cleanup) _cleanup(); } catch (_) { /* Don't let cleanup errors block navigation */ }
-
-  // Only the host resets the room status to 'lobby'.
-  // Non-host players just navigate directly — they don't broadcast a status change
-  // that would force ALL players out of the results screen.
-  if (state.room?.isHost) {
-    try {
-      await Promise.all([
-        deleteAnswersByRoom(state.room.id, state.room.playerId),
-        // current_question is carried by the op_set_phase call below, and
-        // since 061 it is not a column a client may write.
-        updateGameState(state.room.id, {
-          question_ids: [],
-          question_started_at: null,
-          countdown_started_at: null
-        }),
-        updateRoomStatus(state.room.id, 'lobby')
-      ]);
-      // The phase LAST, and through the server. Everything above is the room
-      // being cleared out; this is the signal that sends every phone back to
-      // the lobby, so it must not arrive before the clear-out it announces.
-      if (!await setPhaseOnServer(state.room.id, state.room.playerId, null, 'lobby', 0)) {
-        await updateGameState(state.room.id, { game_phase: 'lobby' });
-      }
-    } catch (err) {
-      logger.error('Game', 'handlePlayAgain host cleanup failed', err);
-      showToast('Error resetting room — retrying...', 'error');
-    }
-  }
-
   sessionStorage.setItem('oracle_party_returning_from_game', '1');
   navigateWithFadeReplace('lobby.html');
 }
@@ -2140,4 +2168,10 @@ export async function updateScores(answersAlreadyRead = null) {
   const read = answersAlreadyRead || await fetchAllAnswers(state.room.id);
   const allAnswers = answersForCurrentGame(read, state.questions);
   state.scores = computeScoresFromAnswers(allAnswers, state.players);
+  // What each row looked like when these scores were drawn, so an UPDATE that
+  // changes nothing scoring can be told apart from a real correction.
+  state._scoreSigs = new Map(read.map(a => [String(a.id), answerScoreSig(a)]));
+  // The bets this phone offers next come from the same rows — see
+  // reconcileUsedWagers (stress playtest, 2026-11-06).
+  reconcileUsedWagers(allAnswers);
 }

@@ -3,13 +3,14 @@
 // Answer reveal, judgment overrides, feedback UI, honks.
 // ============================================
 
-import { state, canControlGame, canJudge, currentGameAnswers, isPlayerAway, getCategoryLabel, getQuestionText, getCorrectAnswer, getFunFact,
+import { state, canControlGame, canJudge, currentGameAnswers, isPlayerAway, getCategoryLabel, getQuestionCategoryLabel, getQuestionText, getCorrectAnswer, getFunFact,
          showScreen,
          _screenTransitioning, setScreenTransitioning,
          _flagMenuCloseHandler, setFlagMenuCloseHandler,
-         _qbFeedback, setQbFeedback } from './state.js';
+         _qbFeedback, setQbFeedback,
+         judgementBusy, beginJudgement, endJudgement, sentThisRound, trackOwnAdvance } from './state.js';
 import { $, transitionScreens, escapeHtml, renderAvatar, showToast } from '../utils.js';
-import { logger } from '../logger.js';
+import { logger, recordFault } from '../logger.js';
 import { REVEAL_ANSWER_DELAY_MS, RESULTS_ACTION_DELAY_MS, CLOCK_STAMP_TIMEOUT_MS, CLAP_POLL_MS } from '../constants.js';
 import { fetchAnswersForQuestion, updateAnswerJudgment, setJudgementOnServer,
          disqualifyRoundOnServer, undisqualifyRoundOnServer, updateGameState, setPhaseOnServer,
@@ -31,6 +32,7 @@ import { attachProfileCardHandler } from '../profile.js';
 import { screenStillFits } from './phase-order.js';
 import { showChatBar } from './chat.js';
 import { showHostSettingsGear } from './host.js';
+import { titleWordsHtml } from '../titles.js';
 
 // Forward references — set by init.js to avoid circular imports
 let _handleShowScores = null;
@@ -65,7 +67,7 @@ export async function showRevealScreen() {
   const q = state.questions[state.currentQuestion];
   if (!q) return;
 
-  $('#reveal-category').textContent = getCategoryLabel();
+  $('#reveal-category').textContent = getQuestionCategoryLabel(state.questions[state.currentQuestion]);
   $('#reveal-progress').textContent = state.isFinalWagerRound
     ? 'Final Question'
     : `Question ${state.currentQuestion + 1} of ${state.totalQuestions}`;
@@ -565,6 +567,65 @@ export function roundClosed() {
     || state.gamePhase === 'scores_reveal';
 }
 
+/**
+ * A honk arrived from `playerId` while this phone's reveal still draws them as
+ * answering. Their honk can only come from their own reveal screen, so their
+ * answer exists (or is a moment from existing) — the broadcast simply beat the
+ * row's Realtime event here. Read the round once now and once shortly after,
+ * and redraw only if it grew. One read in flight at a time.
+ */
+let _catchUpBusy = false;
+const isRealAnswer = a => { const t = (a.submitted_answer || '').trim(); return !!t && t !== '__WAGER_LOCKED__'; };
+export function catchUpAnswerFrom(playerId) {
+  if (!playerId || _catchUpBusy) return;
+  if (!state.onRevealScreen || state.resultsRevealed) return;
+  if (!state.players.some(p => String(p.id) === String(playerId))) return;
+  const have = (state.currentAnswers || []).find(a => String(a.player_id) === String(playerId));
+  if (have && isRealAnswer(have)) return;
+  const q = state.currentQuestion;
+  _catchUpBusy = true;
+  const pull = async () => {
+    if (!state.onRevealScreen || state.resultsRevealed || state.currentQuestion !== q) return false;
+    const fresh = currentGameAnswers(await fetchAnswersForQuestion(state.room.id, q));
+    if (!state.onRevealScreen || state.resultsRevealed || state.currentQuestion !== q) return false;
+    const got = fresh.some(a => String(a.player_id) === String(playerId) && isRealAnswer(a));
+    if (submittedCount(fresh) > submittedCount(state.currentAnswers)) {
+      const pending = state.currentAnswers.filter(a => String(a.id).startsWith('optimistic-')
+        && !fresh.some(f => String(f.player_id) === String(a.player_id)));
+      state.currentAnswers = [...fresh, ...pending];
+      renderRevealAnswers(state.currentAnswers);
+    }
+    return got;
+  };
+  pull().then(got => got ? null : new Promise(r => setTimeout(r, 1200)).then(pull))
+    .catch(err => logger.warn('Game', 'honk catch-up read failed', err))
+    .finally(() => { _catchUpBusy = false; });
+}
+
+/**
+ * THIS PHONE'S OWN ROW SAYS SOMETHING THIS PHONE NEVER SENT. Unexplained and
+ * reported once (owner, 2026-11-03: "Scorpio" as a friend's answer on his own
+ * phone when he typed nothing). Written to error_logs so the next one can be
+ * read rather than guessed: what the row says, what this page sent, which
+ * round, and whether the room had a bot. Never on a page that did not show the
+ * round itself (a reload cannot know what it sent).
+ */
+const _foreignReported = new Set();
+function reportForeignOwnAnswer(answer) {
+  const text = String(answer.submitted_answer || '').trim();
+  if (!text || text === '__WAGER_LOCKED__') return;
+  const sent = sentThisRound(answer.question_number, answer.question_id);
+  if (!sent || sent.includes(text.toLowerCase())) return;
+  const key = `${answer.id}|${text}`;
+  if (_foreignReported.has(key)) return;
+  _foreignReported.add(key);
+  recordFault('AnswerNotMine',
+    `q${answer.question_number}: my row says "${text.slice(0, 60)}" and this page sent ${sent.length ? sent.map(t => `"${t.slice(0, 40)}"`).join(', ') : 'nothing'}`,
+    { answerId: answer.id, questionId: answer.question_id, playerId: answer.player_id,
+      bots: state.players.filter(p => p.is_bot).map(p => p.id), host: !!state.room?.isHost,
+      phase: state.gamePhase, typed: (document.getElementById('answer-input')?.value || '').slice(0, 60) }, 'warn');
+}
+
 export function renderRevealAnswers(answers, { holdColours = false } = {}) {
   // Colours are painted when the round is revealed AND the caller is not
   // holding them back for the reveal animation. `stillWaiting` deliberately
@@ -578,6 +639,7 @@ export function renderRevealAnswers(answers, { holdColours = false } = {}) {
 
   for (const player of state.players) {
     const answer = answers.find(a => a.player_id === player.id);
+    if (answer && String(player.id) === String(state.room?.playerId)) reportForeignOwnAnswer(answer);
     const row = document.createElement('div');
     row.className = 'answer-row' + (isPlayerAway(player.id) ? ' answer-row--away' : '');
     row.dataset.playerId = player.id;
@@ -595,7 +657,7 @@ export function renderRevealAnswers(answers, { holdColours = false } = {}) {
     row.dataset.profilePlayerId = player.id;
     if (player.user_id) row.dataset.profileUserId = player.user_id;
 
-    const titleHtml = player.title ? `<span class="player-title">${escapeHtml(player.title)}</span>` : '';
+    const titleHtml = player.title ? `<span class="player-title" data-title="${escapeHtml(player.title)}">${titleWordsHtml(player.title)}</span>` : '';
 
     // On the FINAL question every player already has a row the moment they lock
     // a wager: lockInFinalWager writes __WAGER_LOCKED__ as a placeholder so
@@ -758,6 +820,23 @@ export function renderRevealAnswers(answers, { holdColours = false } = {}) {
   // Profile card on player tap
   attachProfileCardHandler(newContainer, () => state.players, state.room.id,
     () => state.room?.playerId);
+
+  // THE BUTTON FOLLOWS THE ROWS. Every road that learns of an answer redraws
+  // here, and only some of them also refreshed the controller's button — the
+  // Realtime UPDATE did not, and on the FINAL round every answer is an UPDATE
+  // (each player already holds a __WAGER_LOCKED__ row). So the host read
+  // "Reveal Early" with everybody answered (owner, 2026-11-03). One place now.
+  if (state.onRevealScreen && !state.resultsRevealed) {
+    const everyone = countAnswersFrom(state.currentAnswers, state.players) >= state.players.length;
+    if (everyone) {
+      const t = $('#reveal-timer');
+      if (t) t.style.display = 'none';
+    }
+    if (canControlGame()) {
+      if (everyone) enableRevealButton();
+      updateRevealButtonText();
+    }
+  }
 }
 
 export function enableNextQuestion() {
@@ -1111,6 +1190,10 @@ export async function handleJudgmentOverride(e) {
 
   const answerId = toggle.dataset.answerId;
   if (!answerId) return;
+  // ONE WRITE AT A TIME PER ANSWER. A second tap while the first is out reads
+  // the verdict the first already flipped and flips it back — see
+  // beginJudgement in state.js.
+  if (judgementBusy(answerId)) return;
 
   // Use cached answers — no DB fetch
   const answer = state.currentAnswers.find(a => String(a.id) === String(answerId));
@@ -1133,14 +1216,21 @@ export async function handleJudgmentOverride(e) {
   // Persist to DB — Realtime event will update other clients
   // The DATABASE recomputes the points from the answer's own wager (049), so
   // no score is sent. Falls back to the direct write when it is not installed.
-  const served = await setJudgementOnServer(answerId, newCorrect, state.room?.playerId);
+  beginJudgement(answerId, newCorrect);
+  let served;
+  try {
+    served = await setJudgementOnServer(answerId, newCorrect, state.room?.playerId);
+    if (!served.ok && served.unavailable) {
+      await updateAnswerJudgment(answerId, newCorrect, newScore);
+    }
+  } finally {
+    endJudgement(answerId, served && (served.ok || served.unavailable) ? newCorrect : prevCorrect);
+  }
   // ONLY WHEN THE FUNCTION IS ABSENT. A real failure must not be retried
   // directly: migration 049 revoked UPDATE on `answers`, so the direct write
   // matches zero rows and reports SUCCESS — the host sees the toggle flipped and
   // nobody else's score moves.
-  if (!served.ok && served.unavailable) {
-    await updateAnswerJudgment(answerId, newCorrect, newScore);
-  } else if (!served.ok) {
+  if (!served.ok && !served.unavailable) {
     // PUT THE TOGGLE BACK. Leaving it flipped is the screen asserting a score
     // that does not exist — the fault CLAUDE.md #5 is about, on the one control
     // whose entire job is correcting a score.
@@ -1483,22 +1573,29 @@ async function _advanceFromRound(advancingFrom) {
     // old behaviour rather than stalling; migration 069 makes op_set_phase
     // clear the stamp in the same statement as the phase, which closes the
     // window by construction and leaves this as belt and braces.
-    state.currentQuestion = advancingFrom + 1;
-    const roomWrite = (async () => {
+    const target = advancingFrom + 1;
+    state.currentQuestion = target;
+    const roomWrite = trackOwnAdvance((async () => {
       await Promise.race([
         updateGameState(state.room.id, { question_started_at: null })
           .catch(err => logger.warn('Game', 'Could not clear the previous round clock', err)),
         new Promise(resolve => setTimeout(resolve, CLOCK_STAMP_TIMEOUT_MS)),
       ]);
+      // THE ROUND DECIDED AT THE PRESS, never re-read after the await above:
+      // a stale room read once put state.currentQuestion back during it, and
+      // this announced the round that had just finished (stress playtest,
+      // 2026-11-06). Math.max so a phone that has meanwhile followed the room
+      // further cannot pull the room back either.
+      const round = Math.max(target, state.currentQuestion);
       if (!await setPhaseOnServer(state.room.id, state.room.playerId, null,
-                                  'question', state.currentQuestion)) {
+                                  'question', round)) {
         await updateGameState(state.room.id, {
           game_phase: 'question',
-          current_question: state.currentQuestion,
+          current_question: round,
           question_started_at: null
         });
       }
-    })();
+    })());
     // showQuestionScreen's clock stamp is the ONE thing that waits on this —
     // op_start_clock checks the phase it is given against the room's, so
     // stamping before the phase lands is refused however long you wait.

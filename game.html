@@ -20,6 +20,20 @@
     // top of each page's init().
     window.__appBootGuard = setTimeout(function () {
       if (window.__appReady) return;
+      // SELF-REPAIR, ONCE. Right after an update a phone can hold a broken mix
+      // of old and new saved files (2026-10-30: the owner's phone, fine in a
+      // private tab). Throw away the offline copies and the service worker and
+      // reload once before blaming the connection.
+      try {
+        if (!sessionStorage.getItem('op_boot_repair')) {
+          sessionStorage.setItem('op_boot_repair', '1');
+          var jobs = [];
+          if (window.caches) jobs.push(caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); }));
+          if (navigator.serviceWorker) jobs.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); }));
+          Promise.all(jobs).catch(function () {}).then(function () { location.reload(); });
+          return;
+        }
+      } catch (e) { /* storage blocked: fall through to the message */ }
       document.body.style.opacity = '1';
       document.body.innerHTML =
         '<div style="min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px;text-align:center;font-family:system-ui,-apple-system,sans-serif;color:#3a3530;background:#F8F7F4;">' +
@@ -33,7 +47,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;0,9..144,700;0,9..144,800;0,9..144,900;1,9..144,400&family=Plus+Jakarta+Sans:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap">
-  <link rel="stylesheet" href="css/style.css?v=20261029g">
+  <link rel="stylesheet" href="css/style.css?v=20261119b">
   <style>html, body { overscroll-behavior-y: contain; }</style>
 </head>
 <body style="opacity:0">
@@ -69,6 +83,7 @@
         <div class="game-progress">
           <span id="question-category" class="game-progress__category"></span>
           <span id="question-progress" class="game-progress__count"></span>
+          <button class="honk-sound-toggle honk-sound-toggle--header" aria-label="Honk sound">🔊</button>
           <button class="host-settings-gear hidden" aria-label="Room settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
         </div>
         <div class="timer">
@@ -99,7 +114,7 @@
           >
           <button id="btn-submit-answer" class="btn btn-primary">Submit</button>
         </div>
-        <p id="submit-status" class="waiting-text hidden">Answer submitted — waiting for others...</p>
+        <p id="submit-status" class="waiting-text hidden">Waiting for others</p>
       </div>
 
       <div class="game-footer"></div>
@@ -116,6 +131,7 @@
         <div class="game-progress">
           <span id="reveal-category" class="game-progress__category"></span>
           <span id="reveal-progress" class="game-progress__count"></span>
+          <button class="honk-sound-toggle honk-sound-toggle--header" aria-label="Honk sound">🔊</button>
           <button class="host-settings-gear hidden" aria-label="Room settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
         </div>
         <div class="timer" id="reveal-timer" style="display: none;">
@@ -202,6 +218,7 @@
         <div class="game-progress">
           <span id="scores-category" class="game-progress__category"></span>
           <span id="scores-progress" class="game-progress__count"></span>
+          <button class="honk-sound-toggle honk-sound-toggle--header" aria-label="Honk sound">🔊</button>
           <button class="host-settings-gear hidden" aria-label="Room settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
         </div>
       </div>
@@ -233,6 +250,7 @@
         <div class="game-progress">
           <span id="fw-category" class="game-progress__category"></span>
           <span class="game-progress__count">Final Wager</span>
+          <button class="honk-sound-toggle honk-sound-toggle--header" aria-label="Honk sound">🔊</button>
           <button class="host-settings-gear hidden" aria-label="Room settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
         </div>
         <!-- Fixed 20 seconds, not the room's question-timer setting: that
@@ -259,9 +277,8 @@
       <div class="game-content" style="justify-content: flex-start;">
         <div class="final-wager">
           <h2 class="final-wager__title">Final Wager</h2>
-          <p class="final-wager__subtitle">How confident are you?</p>
           <p class="final-wager__score">Your score: <span id="fw-current-score">0</span></p>
-          <p class="final-wager__warning">Wrong answers lose wagered points!</p>
+          <p class="final-wager__warning">Wrong answer loses your wager</p>
 
           <div class="final-wager__options">
             <button class="fw-option" data-wager="0">0</button>
@@ -270,7 +287,7 @@
           </div>
 
           <button id="btn-fw-lock" class="btn btn-primary" style="margin-top: var(--space-sm); display: none;">Lock In</button>
-          <p id="fw-status" class="waiting-text hidden">Wager locked &mdash; waiting for others...</p>
+          <p id="fw-status" class="waiting-text hidden">Waiting for others</p>
         </div>
 
         <!-- Inline difficulty vote — ABOVE the player list, so the two things
@@ -319,6 +336,7 @@
         <div class="game-progress">
           <span id="results-category" class="game-progress__category"></span>
           <span class="game-progress__count">Final Results</span>
+          <button class="honk-sound-toggle honk-sound-toggle--header" aria-label="Honk sound">🔊</button>
           <button class="host-settings-gear hidden" aria-label="Room settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
         </div>
       </div>
@@ -383,7 +401,6 @@
         <div class="room-settings__row"><span>Questions</span><b id="room-settings-questions"></b></div>
         <div class="room-settings__row"><span>Question Timer</span><b id="room-settings-timer"></b></div>
         <div class="room-settings__row hidden" data-chaos-setting><span>Chaos Mode</span><b id="room-settings-chaos"></b></div>
-        <p class="settings-group__hint">Set before the game started.</p>
       </div>
 
       <div class="settings-group">
@@ -394,13 +411,11 @@
           <button class="toggle-option" data-value="8">Slow</button>
           <button class="toggle-option" data-value="4">Fast</button>
         </div>
-        <p class="settings-group__hint">Auto-advances between rounds after answers are revealed.</p>
       </div>
 
       <div class="room-settings__host-only">
         <div class="host-settings-divider"></div>
         <button id="btn-return-to-lobby" class="btn btn-block btn-return-lobby">Return to Lobby</button>
-        <p class="settings-group__hint" style="text-align:center;">Ends the game and brings all players back.</p>
       </div>
     </div>
   </div>
@@ -422,6 +437,16 @@
        Difficulty Reveal Overlay (final wager)
        Slot-machine animation; mostly hidden, JS toggles `hidden` class.
        ============================== -->
+  <div id="subject-card" class="subject-card hidden" aria-live="polite">
+    <div class="subject-card__kicker"></div>
+    <div class="subject-card__emoji" aria-hidden="true"></div>
+    <div class="subject-card__label"></div>
+  </div>
+  <div id="category-spin-overlay" class="category-spin hidden">
+    <div class="category-spin__tiles"></div>
+    <div class="category-spin__final"></div>
+  </div>
+
   <div id="difficulty-reveal-overlay" class="difficulty-reveal hidden">
     <div class="difficulty-reveal__title">The Oracle decides…</div>
     <div class="difficulty-reveal__pills">
@@ -439,7 +464,6 @@
     <span class="chat-bar__label">Chat</span>
     <span id="chat-bar-preview" class="chat-bar__preview"></span>
     <span id="chat-bar-badge" class="chat-bar__badge hidden">0</span>
-    <button id="btn-honk-sound" class="honk-sound-toggle" aria-label="Honk sound">🔊</button>
     <span class="chat-bar__arrow">&#9662;</span>
   </div>
   <div id="chat-drawer" class="chat-drawer">
@@ -464,8 +488,7 @@
   <!-- Display Name Modal (fallback) -->
   <div id="seat-lost-modal" class="modal-overlay">
     <div class="modal">
-      <h2 class="modal__title">You're no longer in this game</h2>
-      <p style="font-size: var(--text-sm); color: var(--color-text-dim); margin-bottom: var(--space-lg);">You were away long enough that your seat was given up. Rejoin to keep playing — your answers so far come with you.</p>
+      <h2 class="modal__title" style="margin-bottom: var(--space-lg);">You were away too long</h2>
       <button class="btn btn-primary btn-block" id="seat-lost-rejoin">Rejoin</button>
       <button class="btn btn-secondary btn-block" id="seat-lost-leave" style="margin-top: var(--space-sm);">Leave</button>
     </div>
@@ -473,7 +496,7 @@
 
   <div id="display-name-modal" class="modal-overlay">
     <div class="modal">
-      <h2 class="modal__title">Who Goes There?</h2>
+      <h2 class="modal__title">Your name</h2>
       <input
         type="text"
         id="display-name-input"
@@ -486,11 +509,11 @@
       >
       <p id="display-name-error" style="color: var(--color-danger); font-size: var(--text-sm); margin-top: var(--space-sm); min-height: 1.2em;"></p>
       <button class="btn btn-primary btn-block" id="display-name-submit" style="margin-top: var(--space-lg);">Continue</button>
-      <p class="name-modal__account">Have an account? <button type="button" class="name-modal__link" id="display-name-signin">Sign in</button><br>New here? <button type="button" class="name-modal__link" id="display-name-signup">Create an account</button></p>
+      <p class="name-modal__account"><button type="button" class="name-modal__link" id="display-name-signin">Sign in</button> · <button type="button" class="name-modal__link" id="display-name-signup">Create account</button></p>
     </div>
   </div>
 
-  <script type="module" src="js/game/init.js?v=20261029g"></script>
+  <script type="module" src="js/game/init.js?v=20261119b"></script>
 
 </body>
 </html>

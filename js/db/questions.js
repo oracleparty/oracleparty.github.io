@@ -75,6 +75,24 @@ export async function fetchCategories() {
 }
 
 /**
+ * How many askable questions each (category, subcategory) holds, in one
+ * request (migration 078). Title goals follow these sizes live.
+ *
+ * null when it cannot be read — not installed yet, or a failed request — and
+ * the caller then keeps the target saved with each word, which is what the app
+ * did before 078. Never [] for a failure: "no questions" and "could not look"
+ * are different answers (CLAUDE.md #6).
+ */
+export async function fetchTopicSizes() {
+  const { data, error } = await supabase.rpc('get_topic_sizes');
+  if (error) {
+    logger.warn('Supabase', 'fetchTopicSizes failed (migration 078 may not be applied)', error);
+    return null;
+  }
+  return Array.isArray(data) ? data : null;
+}
+
+/**
  * Count questions matching a category + optional subcategory.
  */
 export async function fetchQuestionCount(category, subcategory = null) {
@@ -306,6 +324,38 @@ export async function fetchAllOpenQuestions(limit, excludeIds = [], playerUserId
     if (unused.length > 0) { const q = unused[Math.floor(Math.random() * unused.length)]; selected.push(q); selectedIds.add(q.id); }
   }
   return selected;
+}
+
+/**
+ * One question for each subject in `subjects`, in that order (an
+ * every-question Draft or Random game: the host has already drawn a subject
+ * per question). Each subject's questions come through
+ * fetchQuestionsByCategory, so the game gets the same "what has this room
+ * already met" selection as any other.
+ */
+export async function fetchQuestionsForSubjects(subjects, excludeIds = [], playerUserIds = []) {
+  const need = {};
+  for (const s of subjects) need[s] = (need[s] || 0) + 1;
+  const cats = Object.keys(need);
+  // A few spare each: a question filed under two drawn subjects can only be used once.
+  const lists = await Promise.all(
+    cats.map(c => fetchQuestionsByCategory(c, need[c] + 3, excludeIds, playerUserIds))
+  );
+  const bySubject = {};
+  cats.forEach((c, i) => { bySubject[c] = lists[i] || []; });
+
+  const taken = new Set();
+  const out = [];
+  for (const s of subjects) {
+    let q = bySubject[s].find(x => !taken.has(x.id));
+    if (!q) {
+      // The subject ran dry; any unused question beats a shorter game.
+      logger.warn('Supabase', `No unused ${s} question left for this game; using another subject`);
+      q = lists.flat().find(x => !taken.has(x.id));
+    }
+    if (q) { out.push(q); taken.add(q.id); }
+  }
+  return out;
 }
 
 /**

@@ -261,6 +261,32 @@ try {
   }
 
   // ============================================================
+  // 3b. SOMEBODY TYPING IN CHAT SHOWS ON THEIR FACE (owner, 2026-11-02)
+  // ============================================================
+  // A neutral ring on the typer's avatar, wherever their row is. Checked both
+  // ways: it appears on another phone while Bob types, and it goes once he
+  // stops — a mark that never clears is a player who looks typing for ever.
+  heading('typing in chat');
+  {
+    const bobSeat = await bob.page.evaluate(() => window.__state?.room?.playerId);
+    await bob.page.evaluate(async () => {
+      (await import(new URL('js/typing.js', location.href).href)).notifyTyping();
+    });
+    let seen = false;
+    for (let i = 0; i < 10 && !seen; i++) {
+      await host.page.waitForTimeout(200);
+      seen = await host.page.evaluate(id => !!document.querySelector(
+        `[data-player-id="${id}"] .avatar.is-typing, .avatar.is-typing[data-profile-player-id="${id}"]`), bobSeat);
+    }
+    note(`Alice sees Bob typing: ${seen}`);
+    if (!seen) problems.push("Bob typed in chat and nothing on Alice's screen showed it");
+    await host.page.waitForTimeout(4000);
+    const stale = await host.page.evaluate(() => document.querySelectorAll('.avatar.is-typing').length);
+    note(`4s after he stopped: ${stale} typing mark(s)`);
+    if (stale) problems.push(`Bob stopped typing and ${stale} avatar(s) still show the typing ring`);
+  }
+
+  // ============================================================
   // 4. HOST SCORE EDITING
   // ============================================================
   heading('host score editing');
@@ -356,6 +382,49 @@ try {
         note(`judgement for that answer: ${wasCorrect} -> ${!!after?.is_correct}`);
         if (!!after?.is_correct === wasCorrect) {
           problems.push('flipping a judgement in Edit Scores did not change the stored answer');
+        }
+
+        // ========================================================
+        // A SECOND TAP WHILE THE FIRST IS STILL BEING SAVED (2026-11-01)
+        //
+        // "I changed my answer to correct then it flipped back and forth." The
+        // toggle did not move until the write and two re-reads had answered,
+        // so on a slow link the host tapped again — and the second tap read the
+        // already-flipped verdict and flipped it BACK, announcing both. So: a
+        // slow server, two taps 300ms apart. The toggle must move on the first
+        // tap, the stored answer must end up flipped ONCE, and the room must be
+        // told once, in points CHANGED, not the round's new score.
+        // ========================================================
+        {
+          const chatBefore = table.store.table('chat_messages').length;
+          const startCorrect = !!table.store.table('answers').find(a => String(a.id) === String(answerId))?.is_correct;
+          table.store.slowFunction('op_set_judgement', 2000);
+          const t = host.page.locator(`#score-edit-sheet .answer-toggle--host[data-answer-id="${answerId}"]`);
+          await t.click().catch(() => {});
+          await host.page.waitForTimeout(150);
+          const movedOnTap = await host.page.evaluate(id => {
+            const el = document.querySelector(`#score-edit-sheet .answer-toggle--host[data-answer-id="${id}"]`);
+            return el ? el.classList.contains('answer-toggle--correct') : null;
+          }, answerId).catch(() => null);
+          await host.page.waitForTimeout(150);
+          await t.click().catch(() => {});
+          await host.page.waitForTimeout(4500);
+          table.store.normalFunction('op_set_judgement');
+          const end = !!table.store.table('answers').find(a => String(a.id) === String(answerId))?.is_correct;
+          const lines = table.store.table('chat_messages').slice(chatBefore)
+            .map(m => m.message || m.content || '').filter(t => /Host changed/.test(t));
+          note(`double tap on a slow server: shown on tap ${movedOnTap}, stored ${startCorrect} -> ${end}, announced ${JSON.stringify(lines)}`);
+          if (movedOnTap !== !startCorrect) {
+            problems.push('the Edit Scores toggle did not move when tapped — it waited for the server, which is what invites the second tap');
+          }
+          if (end === startCorrect) {
+            problems.push('a second tap while the first was still saving flipped the verdict back — the reported flip-flop');
+          }
+          if (lines.length !== 1) {
+            problems.push(`one verdict change was announced ${lines.length} times`);
+          } else if (/\(\+0 points\)/.test(lines[0]) || !/(points?\)|no change in points\))$/.test(lines[0])) {
+            problems.push(`the announcement does not state the change in points: ${lines[0]}`);
+          }
         }
 
         // ========================================================

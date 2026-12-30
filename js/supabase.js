@@ -23,11 +23,11 @@ export {
 export {
   addPlayer, claimSeat, addBot, isBannedFromRoom, promoteToHost, demoteHost, promoteToCohost, demoteCohost,
   removePlayer, kickPlayer, removePlayerBeacon, markDisconnectedBeacon, playerHeartbeat,
-  fetchPlayers, toggleReady,
+  fetchPlayers, toggleReady, draftAvailable, setDraftMove,
   subscribeToPlayers, insertGamePlay, incrementQuestionsAnswered, completeGamePlay,
   submitAnswer, fetchAnswersForQuestion, updateAnswerJudgment,
   fetchAllAnswers, insertBlankAnswers, insertAnswersIfAbsent, upsertAnswers, botAnswerOnServer,
-  submitAnswerViaServer, fillBlankAnswersViaServer,
+  submitAnswerViaServer, fillBlankAnswersViaServer, saveDraftOnServer,
   setJudgementOnServer, disqualifyRoundOnServer, undisqualifyRoundOnServer,
   deleteAnswersByRoom, reassignPlayerAnswers, subscribeToAnswers,
   clapAnswerOnServer, fetchClaps, recordClapsOnServer, subscribeToClaps,
@@ -36,14 +36,14 @@ export {
 // --- Questions ---
 export {
   fetchCategories, fetchQuestionCount, fetchQuestionsByCategory,
-  fetchAllOpenQuestions, fetchExclusiveWildCardQuestions,
+  fetchAllOpenQuestions, fetchExclusiveWildCardQuestions, fetchQuestionsForSubjects,
   fetchAllOpenQuestionCount, fetchExclusiveWildCardCount,
   fetchQuestionHistoryForUsers, fetchQuestionByDifficulty, fetchQuestionsByIds,
   upsertQuestionHistory, recordRoundHistory, amendQuestionHistory, revokeQuestionHistory,
   fetchMasteryCounts,
   upsertQuestionFeedback, deleteQuestionFeedbackByVoter, fetchQuestionFeedback,
   fetchCategoryPlayCounts, recordQuestionOutcome, recordAnswerText, fetchAnswerTally,
-  fetchQuestionPlayStats,
+  fetchQuestionPlayStats, fetchTopicSizes,
 } from './db/questions.js';
 
 // --- Chat ---

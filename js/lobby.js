@@ -35,6 +35,7 @@ import {
   deleteAnswersByRoom,
   demoteCohost,
   toggleReady,
+  setDraftMove,
   updateRoomStatus,
   updateGameState,
   setPhaseOnServer,
@@ -48,15 +49,23 @@ import {
   toggleMessageHeart,
   fetchAllOpenQuestionCount,
   fetchExclusiveWildCardCount,
-  chaosAvailable
+  chaosAvailable,
+  draftAvailable
 } from './supabase.js';
-import { getDisplayName, ensureDisplayName, ensureAnonymousIdentity, initAuth, getCurrentUser, getAuthUserId, rememberChatCutoff, rememberSeat, recallSeat } from './auth.js';
+import { getDisplayName, seatTitle, ensureDisplayName, ensureAnonymousIdentity, initAuth, getCurrentUser, getAuthUserId, rememberChatCutoff, rememberSeat, recallSeat } from './auth.js';
 import { initHonkSystem, sendHonk, getHonkCount, destroyHonkSystem, setHonkChaos, attachHonkSoundToggle, updateHonkBadges } from './honk.js';
 import { initTypingIndicator, notifyTyping, destroyTypingIndicator } from './typing.js';
 import { attachProfileCardHandler } from './profile.js';
 import { updatePresence } from './presence.js';
 import { initThemeToggle } from './theme.js';
 import { CATEGORY_META, resolveCategoryLabel, resolveSubcategoryIcon, findSubcategoryNode } from './categories.js';
+import { titleWordsHtml, repaintTitleColours } from './titles.js';
+import { loadTitleWords } from './title-content.js';
+import {
+  DRAFT_CATEGORIES, DRAFT_SHORT_LABELS, isDraftRoom, isSpinRoom,
+  encodeDraftMove, parseDraftMove, draftTally, draftStatus,
+  spinKind, spinKey, spinsEveryQuestion, vetoAllowed
+} from './draft-logic.js';
 
 // --- State ---
 let room = null;
@@ -186,6 +195,7 @@ async function init() {
   // came back as a second copy of themselves. localStorage, so it survives the
   // browser closing rather than just a refresh.
   rememberSeat(room.id, room.playerId);
+  restoreMyDraftMove();
 
   // Validate room still exists (may have been deleted while player was away)
   const { data: currentRoom } = await fetchRoom(room.id);
@@ -211,6 +221,26 @@ async function init() {
   if (currentRoom.status === 'playing' && !isReturningFromGame) {
     window.location.replace('game.html');
     return;
+  }
+  // Back from a game the room has not yet closed: see _awaitingRoomReset.
+  _awaitingRoomReset = isReturningFromGame && currentRoom.status === 'playing';
+  // THE HOST CAME BACK BEFORE THE ROOM DID — which is now always. Back to
+  // Lobby leaves the game page on the tap (handlePlayAgain), so the room is
+  // reset HERE: answers, question list, clocks, status, then the phase that
+  // sends every other phone home from the results. Each step is idempotent, so
+  // a reset that already landed (the gear's Return to Lobby) changes nothing.
+  if (isReturningFromGame && room.isHost
+      && (currentRoom.status === 'playing' || currentRoom.game_phase !== 'lobby')) {
+    (async () => {
+      await Promise.all([
+        deleteAnswersByRoom(room.id, room.playerId),
+        updateGameState(room.id, { question_ids: [], question_started_at: null, countdown_started_at: null }),
+        updateRoomStatus(room.id, 'lobby'),
+      ]);
+      if (!await setPhaseOnServer(room.id, room.playerId, null, 'lobby', 0)) {
+        await updateGameState(room.id, { game_phase: 'lobby' });
+      }
+    })().catch(e => logger.warn('Lobby', 'could not finish resetting the room after a game', e));
   }
 
   // Subscribe to Realtime (with status monitoring)
@@ -254,6 +284,9 @@ async function init() {
   // Repaint the counts only. A whole-list redraw per honk rebuilt the rows
   // under people's fingers mid-spam — see updateHonkBadges.
   initHonkSystem(room.id, room.playerId, () => updateHonkBadges());
+  // Owner-written title words arrive by fetch, so rows drawn before they land
+  // show those words plain; colour them in once they are here.
+  loadTitleWords().then(() => repaintTitleColours()).catch(() => {});
   attachHonkSoundToggle($('#btn-honk-sound'));
   chaosAvailable().then(ok => {
     if (ok) settingsModal?.querySelectorAll('[data-chaos-setting]').forEach(el => el.classList.remove('hidden'));
@@ -331,8 +364,20 @@ async function init() {
   initThemeToggle();
 }
 
+/**
+ * BACK FROM A GAME THE ROOM HAS NOT CLOSED YET. Anybody may tap Back to Lobby
+ * on the results before the host does, and the host's own tap can arrive
+ * before its reset lands — so this page can open with the room still marked
+ * `playing`. Every room UPDATE in that window (the host's tally, a setting)
+ * carried status 'playing', which this page reads as "a game has started" and
+ * followed straight back to game.html: Back to Lobby that bounced. Until the
+ * room is seen in the lobby, 'playing' is the old game, not a new one.
+ */
+let _awaitingRoomReset = false;
+
 // --- Event Listeners ---
 function attachListeners() {
+  attachDraftListeners();
   // Copy code
   btnCopyCode.addEventListener('click', async () => {
     const joinUrl = `${window.location.origin}${window.location.pathname.replace(/[^/]*$/, '')}join.html?code=${room.code}`;
@@ -781,7 +826,7 @@ function _renderPlayerItem(p, { showRoleBadge = false } = {}) {
   // since it was written; this row was the one place staying quiet.
   const titleText = p.is_bot
     ? ''
-    : `<span class="player-title">${escapeHtml(p.title || 'Guest')}</span>`;
+    : `<span class="player-title" data-title="${escapeHtml(p.title || 'Guest')}">${titleWordsHtml(p.title || 'Guest')}</span>`;
   // LINE 2 IS THE TITLE AND NOTHING ELSE, for everybody. The co-host badge sat
   // here for one afternoon and the owner's reading of it was right: beside an
   // italic title it does not look like a role, it looks like the title has been
@@ -887,6 +932,7 @@ function renderPlayers() {
   }
 
   renderAddBotButton();
+  renderDraft();
   // The player list is the source of chat avatars, so this is the moment any
   // message drawn before it arrived can get its face back.
   refreshChatAvatars();
@@ -1335,6 +1381,14 @@ function attachSettingsListeners() {
     }
   });
 
+  // Draft and Random, above the list: the same two choices as on Choose
+  // Category when the room was made. Picking one keeps the room's Spin setting.
+  $('#lobby-spin-entries')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-spin-kind]');
+    if (!btn || !room.isHost) return;
+    selectLobbySubcategory('wild-card', spinKey(btn.dataset.spinKind, spinsEveryQuestion(room)));
+  });
+
   // Category bottom sheet — row taps (multi-level)
   $('#category-sheet-list').addEventListener('click', (e) => {
     const back = e.target.closest('[data-action="back"]');
@@ -1355,14 +1409,7 @@ function attachSettingsListeners() {
         }
       }
       // Leaf or "All" — select
-      room.category = catName;
-      room.subcategory = row.dataset.subcategory || null;
-      lobbySheetNavStack = [];
-      updateCategoryDisplay();
-      renderSettingsCategories();
-      sessionStorage.setItem('oracle_party_room', JSON.stringify(room));
-      updateGameState(room.id, { category: catName, subcategory: room.subcategory });
-      $('#category-sheet').classList.remove('active');
+      selectLobbySubcategory(catName, row.dataset.subcategory || null);
       return;
     }
 
@@ -1392,6 +1439,12 @@ function attachSettingsListeners() {
       option.classList.add('active');
       const key = group.dataset.setting;
       let value = option.dataset.value;
+      if (key === 'spinEvery') {
+        // Stored in the subcategory key itself (see spinKey), not a column.
+        const kind = spinKind(room.subcategory);
+        if (kind) selectLobbySubcategory(room.category, spinKey(kind, value === '1'));
+        return;
+      }
       if (key === 'questionsPerGame' || key === 'questionTimer' || key === 'autoProceed') {
         value = parseInt(value, 10);
       } else if (key === 'chaos') {
@@ -1470,12 +1523,12 @@ async function showRemovedNotice({ banned = false } = {}) {
     ]) : false;
   }
   if (banned) {
-    title.textContent = 'You were removed from this room';
-    body.textContent = 'The host kicked you out, so you cannot rejoin this room.';
+    title.textContent = 'Kicked by the host';
+    body.textContent = '';
     rejoin.classList.add('hidden');
   } else {
-    title.textContent = "You're no longer in this room";
-    body.textContent = 'You were removed from the lobby. You can ask to come back in, or leave.';
+    title.textContent = 'Removed by the host';
+    body.textContent = '';
     rejoin.classList.remove('hidden');
   }
   modal.classList.add('active');
@@ -1589,7 +1642,7 @@ async function ensureCurrentPlayer() {
   if (authUser?.profile) {
     extras.avatarColor = authUser.profile.avatar_color;
     extras.avatarEmoji = authUser.profile.avatar_emoji;
-    extras.title = authUser.profile._cachedTitle || null;
+    extras.title = await seatTitle();
   }
   // This used to adopt an existing row only when there was EXACTLY ONE match
   // and otherwise add another — so at two duplicates it made a third, at three
@@ -1982,7 +2035,9 @@ function updateCategoryDisplay() {
 
   // Show short label: just subcategory leaf name, or category name if no sub
   let shortLabel = meta.label;
-  if (room.subcategory) {
+  if (isSpinRoom(room)) {
+    shortLabel = resolveCategoryLabel(room.category, room.subcategory);
+  } else if (room.subcategory) {
     if (meta.wildCardOptions) {
       const opt = meta.wildCardOptions.find(o => o.key === room.subcategory);
       if (opt) shortLabel = opt.label;
@@ -1992,6 +2047,248 @@ function updateCategoryDisplay() {
     }
   }
   lobbyCategory.textContent = shortLabel;
+  renderDraft();
+  updateSettingsLine();
+}
+
+/**
+ * The room's settings, on the card where everyone sees them (owner,
+ * 2026-11-17). Numbers and the toggles' own words only; read off the same
+ * buttons the host presses, so the two cannot disagree.
+ */
+function updateSettingsLine() {
+  const el = $('#lobby-settings-line');
+  if (!el || !room?.settings) return;
+  const s = room.settings;
+  const parts = [];
+  if (s.questionsPerGame) parts.push(`${s.questionsPerGame} Qs`);
+  if (s.questionTimer) parts.push(`${s.questionTimer}s`);
+  if (spinsEveryQuestion(room)) parts.push('Every question');
+  if (Number(s.autoProceed) > 0) {
+    const word = settingsModal?.querySelector(`[data-setting="autoProceed"] [data-value="${s.autoProceed}"]`)?.textContent.trim();
+    parts.push(word ? `Auto ${word}` : 'Auto');
+  }
+  el.innerHTML = parts.map(p => `<span>${escapeHtml(p)}</span>`).join('');
+}
+
+// ============================================
+// Category draft (see js/draft-logic.js for the rules)
+// ============================================
+
+let _draftSelected = null;   // the tile chosen in the open sheet
+let _draftSaving = false;
+
+function myDraftMove() {
+  const me = players.find(p => String(p.id) === String(room.playerId));
+  return parseDraftMove(me?.draft_move);
+}
+
+function draftAvatars(list) {
+  return list.map(p => renderAvatar({
+    displayName: p.display_name, avatarColor: p.avatar_color, avatarEmoji: p.avatar_emoji,
+    extraClass: 'draft-face'
+  })).join('');
+}
+
+/** What a chip says: blocks on the wheel, or why there are none. */
+function draftStateWord(status, entry) {
+  if (status === 'want') return `×${entry.blocks}`;
+  if (status === 'ban') return 'out';
+  return 'even';
+}
+
+/**
+ * The moves that count in this room. A Random room has vetoes only (owner,
+ * 2026-11-17), so a want left on a seat from a Draft room is not shown there.
+ */
+function roomMoves() {
+  if (isDraftRoom(room)) return players;
+  return players.map(p => (parseDraftMove(p.draft_move)?.kind === 'ban' ? p : { ...p, draft_move: null }));
+}
+function myRoomMove() {
+  const mine = myDraftMove();
+  return mine && (isDraftRoom(room) || mine.kind === 'ban') ? mine : null;
+}
+
+/** The lobby's draft bar: everyone's moves as chips, and a button for yours. */
+function renderDraft() {
+  const bar = $('#draft-bar');
+  if (!bar || !room) return;
+  const on = isSpinRoom(room);
+  bar.classList.toggle('hidden', !on);
+  if (!on) { $('#draft-sheet')?.classList.remove('active'); return; }
+  const draft = isDraftRoom(room);
+  const title = draft ? '<span aria-hidden="true">🗳️</span> Draft' : '<span aria-hidden="true">🎰</span> Random';
+  bar.querySelector('.draft-bar__title').innerHTML = title;
+  const sheetTitle = $('#draft-sheet .bottom-sheet__title');
+  if (sheetTitle) sheetTitle.textContent = draft ? 'Draft' : 'Random';
+
+  const tally = draftTally(roomMoves());
+  const chips = DRAFT_CATEGORIES.filter(c => tally[c]).map(c => {
+    const entry = tally[c];
+    const status = draftStatus(entry);
+    const emoji = CATEGORY_META[c]?.emoji || '';
+    return `<span class="draft-chip draft-chip--${status}" title="${escapeHtml(CATEGORY_META[c]?.label || c)}">
+      <span class="draft-chip__emoji" aria-hidden="true">${emoji}</span>
+      <span class="draft-chip__faces">${draftAvatars([...entry.wants, ...entry.bans])}</span>
+      <span class="draft-chip__state">${draftStateWord(status, entry)}</span>
+    </span>`;
+  }).join('');
+  const chipsEl = $('#draft-chips');
+  chipsEl.innerHTML = chips;
+  chipsEl.classList.toggle('hidden', !chips);
+
+  const mine = myRoomMove();
+  const btn = $('#btn-draft-move');
+  if (mine) {
+    const emoji = CATEGORY_META[mine.category]?.emoji || '';
+    btn.textContent = `${mine.kind === 'want' ? '👍' : '🚫'} ${emoji} ${DRAFT_SHORT_LABELS[mine.category] || mine.category}`;
+    btn.classList.add('draft-bar__btn--made');
+  } else {
+    btn.textContent = draft ? 'Choose' : 'Veto';
+    btn.classList.remove('draft-bar__btn--made');
+  }
+  if ($('#draft-sheet')?.classList.contains('active')) renderDraftSheet();
+}
+
+function openDraftSheet() {
+  if (!isSpinRoom(room)) return;
+  _draftSelected = myRoomMove()?.category || null;
+  renderDraftSheet();
+  $('#draft-sheet').classList.add('active');
+}
+
+function closeDraftSheet() {
+  $('#draft-sheet')?.classList.remove('active');
+}
+
+function renderDraftSheet() {
+  const draft = isDraftRoom(room);
+  const tally = draftTally(roomMoves());
+  const mine = myRoomMove();
+  // Random: a subject that cannot be vetoed without leaving fewer than two in
+  // play is shown, but cannot be chosen.
+  const locked = c => !draft && !vetoAllowed(players, room.playerId, c);
+  if (_draftSelected && locked(_draftSelected)) _draftSelected = null;
+  $('#draft-tiles').innerHTML = DRAFT_CATEGORIES.map(c => {
+    const entry = tally[c];
+    const status = draftStatus(entry);
+    const cls = ['draft-tile'];
+    if (status) cls.push(`draft-tile--${status}`);
+    if (c === _draftSelected) cls.push('draft-tile--selected');
+    if (locked(c)) cls.push('draft-tile--locked');
+    const faces = entry ? draftAvatars([...entry.wants, ...entry.bans]) : '';
+    return `<button type="button" class="${cls.join(' ')}" data-draft-category="${c}" aria-pressed="${c === _draftSelected}"${locked(c) ? ' disabled' : ''}>
+      <span class="draft-tile__emoji" aria-hidden="true">${CATEGORY_META[c]?.emoji || ''}</span>
+      <span class="draft-tile__label">${DRAFT_SHORT_LABELS[c]}</span>
+      <span class="draft-tile__faces">${faces}</span>
+    </button>`;
+  }).join('');
+
+  const actions = $('#draft-actions');
+  if (!_draftSelected) {
+    actions.innerHTML = '';
+    return;
+  }
+  const label = DRAFT_SHORT_LABELS[_draftSelected];
+  const isMine = mine && mine.category === _draftSelected;
+  actions.innerHTML = `
+    ${draft ? `<button type="button" class="draft-act draft-act--want${isMine && mine.kind === 'want' ? ' draft-act--on' : ''}" data-draft-kind="want">👍 Want ${label}</button>` : ''}
+    <button type="button" class="draft-act draft-act--ban${isMine && mine.kind === 'ban' ? ' draft-act--on' : ''}" data-draft-kind="ban">🚫 Veto ${label}</button>
+    ${mine ? '<button type="button" class="draft-act draft-act--clear" data-draft-kind="clear">Clear</button>' : ''}`;
+}
+
+// A MOVE OUTLIVES ITS SEAT. Somebody who leaves and rejoins gets a new seat
+// row, and the move lived on the old one (owner, 2026-11-18: build it). So the
+// move is also kept on this phone, per room, and put back on the new seat.
+const moveKey = () => `oracle_party_move_${room?.id}`;
+function rememberMove(move) {
+  try {
+    if (move) localStorage.setItem(moveKey(), move);
+    else localStorage.removeItem(moveKey());
+  } catch (_) {}
+}
+async function restoreMyDraftMove() {
+  if (!room || !isSpinRoom(room)) return;
+  const me = players.find(p => String(p.id) === String(room.playerId));
+  if (!me) return;
+  if (me.draft_move) { rememberMove(me.draft_move); return; }
+  let saved = null;
+  try { saved = localStorage.getItem(moveKey()); } catch (_) {}
+  const move = parseDraftMove(saved);
+  if (!move) return;
+  // Random takes vetoes only, and never one that would leave fewer than two.
+  if (!isDraftRoom(room) && (move.kind !== 'ban' || !vetoAllowed(players, room.playerId, move.category))) return;
+  me.draft_move = saved;
+  renderDraft();
+  try {
+    const res = await setDraftMove(room.playerId, saved);
+    if (res?.error || res?.missing) { me.draft_move = null; renderDraft(); }
+  } catch (err) {
+    logger.warn('Lobby', 'could not put a remembered draft move back', err);
+    me.draft_move = null;
+    renderDraft();
+  }
+}
+
+/** Save a move at the tap, show it at once, and take it back if it did not land. */
+async function handleDraftMove(kind) {
+  if (_draftSaving || !isSpinRoom(room)) return;
+  if (!isDraftRoom(room) && kind === 'want') return;
+  if (!isDraftRoom(room) && kind === 'ban' && !vetoAllowed(players, room.playerId, _draftSelected)) return;
+  const me = players.find(p => String(p.id) === String(room.playerId));
+  if (!me) return;
+  const next = kind === 'clear' ? null : encodeDraftMove(kind, _draftSelected);
+  if (kind !== 'clear' && !next) return;
+  const before = me.draft_move ?? null;
+  if (before === next) { closeDraftSheet(); return; }
+
+  _draftSaving = true;
+  me.draft_move = next;
+  closeDraftSheet();
+  renderDraft();
+  try {
+    const res = await setDraftMove(room.playerId, next);
+    if (res?.error || res?.missing) {
+      me.draft_move = before;
+      renderDraft();
+      if (res?.missing) {
+        await loadPlayers();
+        if (!players.some(p => String(p.id) === String(room.playerId))) {
+          _seatSeen = true;
+          showRemovedNotice();
+        }
+      }
+    } else {
+      rememberMove(next);
+    }
+  } catch (err) {
+    logger.error('Lobby', 'setDraftMove failed', err);
+    me.draft_move = before;
+    renderDraft();
+    showToast("Couldn't save your draft move", 'error');
+  } finally {
+    _draftSaving = false;
+  }
+}
+
+function attachDraftListeners() {
+  $('#btn-draft-move')?.addEventListener('click', openDraftSheet);
+  $('#draft-chips')?.addEventListener('click', openDraftSheet);
+  const sheet = $('#draft-sheet');
+  if (!sheet) return;
+  sheet.querySelector('.bottom-sheet__backdrop')?.addEventListener('click', closeDraftSheet);
+  sheet.querySelector('.bottom-sheet__handle')?.addEventListener('click', closeDraftSheet);
+  $('#draft-tiles').addEventListener('click', (e) => {
+    const tile = e.target.closest('[data-draft-category]');
+    if (!tile) return;
+    _draftSelected = tile.dataset.draftCategory;
+    renderDraftSheet();
+  });
+  $('#draft-actions').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-draft-kind]');
+    if (btn) handleDraftMove(btn.dataset.draftKind);
+  });
 }
 
 function openSettingsModal() {
@@ -2043,7 +2340,9 @@ function renderSettingsCategories() {
   const icon = resolveSubcategoryIcon(room.category, room.subcategory);
   // Short label: just the leaf subcategory name
   let shortLabel = meta.label;
-  if (room.subcategory) {
+  if (isSpinRoom(room)) {
+    shortLabel = resolveCategoryLabel(room.category, room.subcategory);
+  } else if (room.subcategory) {
     if (meta.wildCardOptions) {
       const opt = meta.wildCardOptions.find(o => o.key === room.subcategory);
       if (opt) shortLabel = opt.label;
@@ -2059,12 +2358,45 @@ function renderSettingsCategories() {
       <span class="category-sheet-row__chevron">\u203A</span>
     </div>
   `;
+  // "Spin" only means something when the subject is drawn at Start.
+  settingsModal.querySelectorAll('[data-spin-setting]').forEach(el => el.classList.toggle('hidden', !isSpinRoom(room)));
+}
+
+/** The host picks a category and subcategory in the lobby's sheet. */
+function selectLobbySubcategory(catName, subcategory) {
+  room.category = catName;
+  room.subcategory = subcategory || null;
+  lobbySheetNavStack = [];
+  updateCategoryDisplay();
+  renderSettingsCategories();
+  syncTogglesToSettings();
+  sessionStorage.setItem('oracle_party_room', JSON.stringify(room));
+  updateGameState(room.id, { category: catName, subcategory: room.subcategory });
+  $('#category-sheet').classList.remove('active');
+}
+
+/** Draft and Random sit above the top level of the list only. Drawn at once,
+ *  taken away only if the database definitely lacks them (082), as on the
+ *  host page. */
+function showLobbySpinEntries(show) {
+  const el = $('#lobby-spin-entries');
+  if (!el) return;
+  if (!show || !room.isHost) { el.classList.add('hidden'); return; }
+  const kind = spinKind(room.subcategory);
+  el.querySelectorAll('[data-spin-kind]').forEach(b => {
+    b.classList.toggle('draft-entry--selected', b.dataset.spinKind === kind);
+  });
+  el.classList.remove('hidden');
+  draftAvailable().then(ok => {
+    if (!ok) el.classList.add('hidden');
+  });
 }
 
 function openLobbyCategorySheet() {
   lobbySheetNavStack = [];
   const sheet = $('#category-sheet');
   const list = $('#category-sheet-list');
+  showLobbySpinEntries(true);
 
   const allCats = Object.entries(CATEGORY_META);
   list.innerHTML = allCats.map(([name, meta]) => {
@@ -2090,6 +2422,7 @@ function lobbySheetDrillIn(catName, items, title, parentKey) {
 
 function renderLobbySheetLevel(catName, items, title, parentKey) {
   const list = $('#category-sheet-list');
+  showLobbySpinEntries(false);
   const allSubcategory = parentKey || '';
   list.innerHTML = `
     <div class="category-sheet-back" data-action="back">\u2190 ${title}</div>
@@ -2118,6 +2451,7 @@ function renderLobbySheetLevel(catName, items, title, parentKey) {
 function renderLobbySheetWildCardOptions(catName, meta) {
   const list = $('#category-sheet-list');
   lobbySheetNavStack.push({ catName, items: null, title: meta.label, parentKey: null, isWildCard: true });
+  showLobbySpinEntries(false);
   list.innerHTML = `
     <div class="category-sheet-back" data-action="back">\u2190 ${meta.label}</div>
     ${meta.wildCardOptions.map(opt => `
@@ -2155,7 +2489,9 @@ function syncTogglesToSettings() {
     const key = group.dataset.setting;
     // Default autoProceed to 0 for rooms created before the feature existed
     const raw = room.settings[key];
-    const currentValue = key === 'chaos'
+    const currentValue = key === 'spinEvery'
+      ? (spinsEveryQuestion(room) ? '1' : '0')
+      : key === 'chaos'
       ? (raw ? '1' : '0')
       : String(raw !== undefined && raw !== null ? raw : (key === 'autoProceed' ? 0 : ''));
     group.querySelectorAll('.toggle-option').forEach(opt => {
@@ -2192,6 +2528,7 @@ async function handleSettingChange(key, value) {
 
   // Persist to sessionStorage
   sessionStorage.setItem('oracle_party_room', JSON.stringify(room));
+  updateSettingsLine();
 
   if (key === 'chaos') {
     updateChaosDisplay();
@@ -2216,10 +2553,13 @@ function handleRoomChange(payload) {
   const newRoom = payload.new;
   if (!newRoom) return;
 
+  if (newRoom.status === 'lobby') _awaitingRoomReset = false;
   // Game start — navigate all players. The host has usually gone already, on
   // its own write succeeding (handleStartGame); its echo is then a no-op.
   if (newRoom.status === 'playing') {
     if (isLeaving) return;
+    // The game this phone just LEFT, not a new one — see _awaitingRoomReset.
+    if (_awaitingRoomReset) return;
     isLeaving = true;
     try { cleanup(); } catch (_) {}
     navigateWithFadeReplace('game.html');
@@ -2254,6 +2594,7 @@ function handleRoomChange(payload) {
     if (newRoom.questions_per_game && newRoom.questions_per_game !== room.settings.questionsPerGame) {
       room.settings.questionsPerGame = newRoom.questions_per_game;
       addSystemMessage(`Host changed to ${room.settings.questionsPerGame} questions`);
+
       changed = true;
     }
 
@@ -2277,6 +2618,7 @@ function handleRoomChange(payload) {
 
     if (changed) {
       sessionStorage.setItem('oracle_party_room', JSON.stringify(room));
+      updateSettingsLine();
     }
   }
 }
@@ -2583,7 +2925,9 @@ async function handleVisibilityChange() {
       cleanup();
       sessionStorage.removeItem('oracle_party_room');
       window.location.href = 'index.html';
-    } else if (r.status === 'playing' && !isLeaving) {
+    } else if (r.status === 'lobby') {
+      _awaitingRoomReset = false;
+    } else if (r.status === 'playing' && !isLeaving && !_awaitingRoomReset) {
       isLeaving = true;
       cleanup();
       navigateWithFadeReplace('game.html');
