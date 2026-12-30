@@ -1,5 +1,33 @@
 > **ARCHIVE.** This is the full handover file as it stood on 2026-11-15, moved here unchanged when `CLAUDE.md` was rewritten as a short guide. It is the record of every fault, measurement and owner decision. Search it by keyword before re-investigating anything. Code comments that cite "CLAUDE.md #N" mean the numbered facts under "Critical Architectural Facts" below.
 
+> ## 2026-12-30 — the question bank audit begins; two remembered decisions were never written down
+>
+> **The owner asked for a full audit** of a bank built from a mostly British
+> source about a year ago: wrong or outdated answers, UK-only material,
+> obscurity, sports being all soccer, and what the flags have in common. They
+> also want players' typed answers read beside each flag. Their answers:
+>
+> | Question | Answer |
+> |---|---|
+> | First job | the audit, ahead of titles, bots and new modes |
+> | A fixable question | "I propose, you approve" |
+> | Flags on a fixed question | archive them |
+> | New flag reasons | Too obscure, Outdated, "if it still is clean" |
+> | Too easy | not a fault by itself: "we want a balance" |
+> | Bluff round | later, after the audit and the half-built parts |
+>
+> **Two things the owner remembers agreeing are recorded nowhere:** a ratio of
+> easy / medium / hard, and "closest answer wins" for numbers and dates. READ:
+> every branch, every version of the notes and all 1,058 commits. The chats
+> themselves were NOT read in full. Closest answer was restated and is in
+> `CLAUDE.md` now ("definitely for some that the exact number or date is
+> insanely difficult ... in a group"); the ratio still needs its numbers.
+>
+> **A cloud checkout is SHALLOW (50 commits).** The first history search ran on
+> those 50 and reported nothing, and the work branch looked unrelated to the
+> live one. `git fetch --unshallow` before searching history or concluding that
+> two branches share none.
+
 > ## 2026-11-19 (later) — Explanatory copy cut across the site
 >
 > **Owner:** "remove all ai slop … keep it clean, crisp, and human", then

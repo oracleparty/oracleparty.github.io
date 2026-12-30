@@ -314,6 +314,17 @@ node tests/harness/scenario-<name>.mjs      # robot playtests (list: tests/harne
 - **End of game:** podium (glide replay, tap only, no sheen, measured 24px
   gaps) then a scrolling results page with Favourite Answers carousel.
   Review Questions is a read-only record.
+- **Question bank audit** (owner, 2026-12-30): every fix is PROPOSED and the
+  owner approves it by name before anything is written, answers and alternates
+  included. Look for: wrong or outdated, British-only, too obscure, and
+  balance inside a subject (sports reads as all soccer). **Too easy is not a
+  fault by itself**; the bank wants a mix.
+- **A fixed question's flags are archived, not deleted** (owner, 2026-12-30).
+  NOT built: the admin page's Unflag and Remove Q still delete them.
+- **Closest answer wins** (owner, 2026-12-30): in a group, for questions whose
+  exact number or date is insanely hard. Ordinary dates and numbers keep the
+  content rules. NOT designed: how it scores, and what a solo game against the
+  bot does.
 - **Chat:** you arrive to an empty room (cut-off set once per room).
 - **Mastery list stays** beside the Map. The Map: fill height is mastery,
   colour is rank, glow from half a topic, Mythic pulses.
@@ -373,6 +384,16 @@ lists are in `docs/HISTORY.md`.
 - **Bot characters** (names, strengths, speed, wager habits).
 - **Sound** beyond the honk; must be mutable.
 - **A real logo** (uploading one triggers Google's brand review; do it once).
+- **Question bank audit** (started 2026-12-30, agreed as the first job):
+  `scripts/export-bank.mjs` + `bank-export.yml` export the bank, flags and
+  what players typed. Then: flags with the typed answers beside them, the
+  whole bank, balance per subject, and tagging closest-answer candidates.
+  With it: flag archiving, and two new flag reasons (Too obscure, Outdated) if
+  the menu still looks clean with seven.
+- **Difficulty mix:** the owner remembers agreeing a ratio of easy / medium /
+  hard. It is in no note, code or commit (all 1,058 searched 2026-12-30), and
+  regular rounds ignore difficulty today. Get the numbers from the owner.
+- **More questions from other databases:** wanted, everything vetted first.
 - **Questions:** History's Ancient (58) and Medieval (52) need about a dozen
   each to clear the 60 floor.
 - **Bluff round: designed with the owner 2026-11-15, NOT built.** A host
