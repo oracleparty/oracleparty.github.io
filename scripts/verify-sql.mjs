@@ -99,6 +99,7 @@ const MIGRATIONS = [
   '080_the_final_question_gets_more_time.sql',
   '081_a_typed_answer_is_kept_as_a_draft.sql',
   '082_category_draft.sql',
+  '083_a_resolved_flag_is_kept.sql',
 ];
 
 // EVERY MIGRATION FROM 045 ON MUST BE IN THAT LIST OR EXCUSED BY NAME.

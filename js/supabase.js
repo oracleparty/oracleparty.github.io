@@ -42,6 +42,7 @@ export {
   upsertQuestionHistory, recordRoundHistory, amendQuestionHistory, revokeQuestionHistory,
   fetchMasteryCounts,
   upsertQuestionFeedback, deleteQuestionFeedbackByVoter, fetchQuestionFeedback,
+  archiveQuestionFlags, fetchFlagArchive,
   fetchCategoryPlayCounts, recordQuestionOutcome, recordAnswerText, fetchAnswerTally,
   fetchQuestionPlayStats, fetchTopicSizes,
 } from './db/questions.js';

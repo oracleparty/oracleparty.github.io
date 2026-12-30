@@ -92,6 +92,11 @@ try {
     { id: 'f4', question_id: 'q2', voter_id: 'device:ddd', room_id: null,
       player_name: 'Gus', feedback_type: 'thumbs_up', flag_reason: null },
   ]);
+  // q1 was flagged and fixed once already, so its new flags say the fix missed.
+  table.store.seed('flag_archive', [
+    { id: 900, question_id: 'q1', flag_reason: 'ambiguous', resolution: 'fixed',
+      resolved_at: '2026-12-01T12:00:00Z' },
+  ]);
 
   // ============================================================
   // 1. THE GATE
@@ -270,9 +275,39 @@ try {
   if (!flagged.includes('Test question 1')) {
     problems.push('the most-flagged question is not listed in the flagged queue');
   }
-  if (!/wrong_answer|typo/i.test(flagged)) {
+  if (!/wrong answer/i.test(flagged)) {
     problems.push('the flagged queue does not show the reason players gave');
   }
+
+  // --- 3b. RESOLVING A FLAG KEEPS IT (migration 083) ---
+  const liveFlags = id => table.store.table('question_feedback')
+    .filter(f => f.question_id === id && f.feedback_type === 'flag').length;
+  const flagRow = id => admin.page.locator(`#flagged-queue [data-qid="${id}"]`);
+  if (!/fixed/i.test(await flagRow('q1').locator('.admin-flag-row__past').textContent({ timeout: 2000 }).catch(() => ''))) {
+    problems.push('a question flagged again after a fix does not say it was fixed before');
+  }
+
+  // Before the SQL is run: nothing may be lost, and the screen may not pretend.
+  table.store.hideFunction('op_admin_archive_flags');
+  await flagRow('q3').locator('[data-dismiss]').click();
+  await admin.page.waitForTimeout(900);
+  const missingLabel = (await flagRow('q3').locator('[data-dismiss]').textContent({ timeout: 2000 }).catch(() => '')).trim();
+  note(`Unflag without the SQL: button reads ${JSON.stringify(missingLabel)}, live flags ${liveFlags('q3')}`);
+  if (liveFlags('q3') !== 1) problems.push('Unflag DELETED the flag because the archive is not installed');
+  if (!/083/.test(missingLabel)) problems.push(`Unflag could not archive and the button reads ${JSON.stringify(missingLabel)}`);
+  table.store.showFunction('op_admin_archive_flags');
+
+  await flagRow('q3').locator('[data-fixed]').click();
+  await admin.page.waitForTimeout(900);
+  const kept = table.store.table('flag_archive').filter(r => r.question_id === 'q3');
+  note(`Fixed: live flags ${liveFlags('q3')}, archived ${JSON.stringify(kept.map(r => [r.flag_reason, r.resolution]))}`);
+  if (liveFlags('q3') !== 0) problems.push('pressing Fixed left the flag in the live queue');
+  if (kept.length !== 1 || kept[0].resolution !== 'fixed' || kept[0].flag_reason !== 'outdated') {
+    problems.push(`pressing Fixed did not keep the flag: ${JSON.stringify(kept)}`);
+  }
+  if (kept[0] && ('player_name' in kept[0] || 'voter_id' in kept[0])) problems.push('the archive names who flagged it');
+  if (await flagRow('q3').count() !== 0) problems.push('a fixed question is still listed in the flagged queue');
+  if (liveFlags('q1') !== 2) problems.push("archiving one question's flags touched another's");
 
   // ============================================================
   // 4. QUESTION HEALTH

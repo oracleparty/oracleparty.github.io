@@ -677,6 +677,7 @@ const RPC_PROBES = [
   // establish that it EXISTS but not that an admin may call it. That is the
   // right split: a visitor being able to end rooms is the thing it prevents.
   ['op_admin_end_room', { p_room_id: NOT_A_UUID }],
+  ['op_admin_archive_flags', { p_question_id: NOT_A_UUID, p_resolution: 'fixed' }],
 
   // Migration 053 — the leaderboard. p_user_ids is an ARRAY, so the unparseable
   // uuid goes inside it; PostgREST casts before the body runs either way.
@@ -920,6 +921,9 @@ const CONSEQUENCES = [
   { object: 'op_admin_end_room', kind: 'rpc',
     fix: 'run migrations/051_the_three_writes_049_took_away.sql',
     breaks: ["the admin dashboard's End button on a stuck room does nothing and says it worked"] },
+  { object: 'op_admin_archive_flags', kind: 'rpc',
+    fix: 'run migrations/083_a_resolved_flag_is_kept.sql',
+    breaks: ['a flagged question cannot be resolved from the admin page, and "Too obscure" / "Outdated" flags are filed as "Other"'] },
 
   // THE LOCKDOWN (048, 049, 056, 057, 058, 060, 061). Each of these replaces a
   // right the client no longer has, so "missing" means REFUSED, not "slower".

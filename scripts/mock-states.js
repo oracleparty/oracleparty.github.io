@@ -1117,6 +1117,22 @@ export const STATES = {
   // ==========================================
   // GAME.HTML — Reveal
   // ==========================================
+  // The flag menu itself, open: an absolutely positioned panel hanging under a
+  // button, so its length and width both need looking at on the smallest phone.
+  'reveal-flag-menu': {
+    page: 'game',
+    screen: 'reveal-screen',
+    inherits: 'reveal-answers',
+    inject: () => {
+      const fb = document.getElementById('reveal-feedback');
+      if (!fb) return;
+      fb.style.display = '';
+      fb.classList.remove('reveal__feedback--faded');
+      const menu = fb.querySelector('.feedback-flag-menu');
+      if (menu) menu.style.display = '';
+    },
+  },
+
   // Flagging a question as "Other", with the free-text box open. The flag is
   // already saved by the time this shows; the note is the follow-up. This state
   // exists because .feedback-flag-menu and .feedback-flag-note had never once
@@ -1743,20 +1759,22 @@ export const STATES = {
       // Mirrors loadFlaggedQueue() in js/admin.js.
       const flagged = [
         ['Which artist painted the ceiling of the Sistine Chapel between 1508 and 1512?',
-         'Michelangelo', 3, 'Wrong answer, Too obscure',
-         ['it also accepts Michelangelo Buonarroti surely']],
-        ['What is the capital of Australia?', 'Canberra', 1, 'Typo', []],
+         'Michelangelo', 3, 'another valid answer, too obscure',
+         ['it also accepts Michelangelo Buonarroti surely'], 'fixed 12/30/2026'],
+        ['What is the capital of Australia?', 'Canberra', 1, 'outdated', [], ''],
       ];
-      queue.innerHTML = flagged.map(([q, a, n, reasons, notes]) => `
+      queue.innerHTML = flagged.map(([q, a, n, reasons, notes, past]) => `
         <div class="admin-flag-row">
           <div class="admin-flag-row__text">${q}</div>
           <div class="admin-flag-row__meta">
             <span class="admin-flag-row__answer">A: ${a}</span>
             <span class="admin-flag-row__count">${n} flag${n > 1 ? 's' : ''}</span>
             <span class="admin-flag-row__reasons">${reasons}</span>
+            ${past ? `<span class="admin-flag-row__past">${past}</span>` : ''}
           </div>
           ${notes.map(t => `<div class="admin-flag-row__note">“${t}”</div>`).join('')}
           <div class="admin-flag-row__actions">
+            <button class="btn btn-secondary">Fixed</button>
             <button class="btn btn-secondary">Unflag</button>
             <button class="btn btn-secondary btn-danger-text">Remove Q</button>
           </div>

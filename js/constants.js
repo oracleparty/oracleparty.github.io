@@ -312,3 +312,16 @@ export const MASTERY_TREE_DEPTH_INDENT = 16;
 // network indefinitely, so this bounds it. Timing out lands on the recoverable
 // wording, whose Rejoin is refused with an honest message anyway.
 export const REMOVAL_REASON_TIMEOUT_MS = 3000;
+
+// Why a player flagged a question, keyed as stored. The menu in game.html, the
+// CHECK in migration 083 and this list must name the same reasons;
+// tests/flag-reasons.test.js compares them.
+export const FLAG_LABELS = {
+  wrong_answer: 'wrong answer',
+  ambiguous: 'ambiguous',
+  offensive: 'offensive',
+  alternate_answer: 'another valid answer',
+  too_obscure: 'too obscure',
+  outdated: 'outdated',
+  other: 'other',
+};

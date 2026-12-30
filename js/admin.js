@@ -17,9 +17,10 @@ const CATEGORY_KEYS = Object.keys(CATEGORY_META);
 import { supabase, fetchQuestionCount, fetchSiteSettings, upsertSiteSetting, deleteSiteSetting, fetchAnswerTally, cleanupAbandonedRooms,
   fetchAdminAccountDetails, fetchAccountGames, fetchAccountPlayCounts, endRoomAsAdmin,
   fetchHostReputations, describeHostReputation,
+  archiveQuestionFlags, fetchFlagArchive,
   saveTitleWord, deleteTitleWord } from './supabase.js';
 import { initAuth, getCurrentUser } from './auth.js';
-import { ADMIN_PAGE_SIZE, ADMIN_STATUS_FADE_MS, STALE_TIMEOUT_MS, ABANDONED_ROOM_MS, MIN_HOST_RATINGS } from './constants.js';
+import { ADMIN_PAGE_SIZE, ADMIN_STATUS_FADE_MS, STALE_TIMEOUT_MS, ABANDONED_ROOM_MS, MIN_HOST_RATINGS, FLAG_LABELS } from './constants.js';
 
 // ============================================
 // INIT
@@ -933,10 +934,10 @@ async function loadFlaggedQueue() {
 
   // Fetch question details for flagged IDs
   const qIds = Object.keys(grouped);
-  const { data: questions } = await supabase
-    .from('questions')
-    .select('*')
-    .in('id', qIds);
+  const [{ data: questions }, archive] = await Promise.all([
+    supabase.from('questions').select('*').in('id', qIds),
+    fetchFlagArchive(qIds)
+  ]);
 
   const qMap = {};
   for (const q of (questions || [])) qMap[q.id] = q;
@@ -948,7 +949,9 @@ async function loadFlaggedQueue() {
     const q = qMap[qId];
     const qText = q?.question_text || q?.question || 'Unknown question';
     const answer = q?.correct_answer || q?.answer || '?';
-    const reasons = [...new Set(info.reasons)].join(', ') || 'No reason';
+    const reasons = [...new Set(info.reasons)].map(r => FLAG_LABELS[r] || r).join(', ') || 'No reason';
+    // Flagged again after being dealt with: the last fix did not hold.
+    const past = archive[qId]?.[0];
     return `
       <div class="admin-flag-row" data-qid="${qId}">
         <div class="admin-flag-row__text">${escapeText(qText)}</div>
@@ -956,9 +959,11 @@ async function loadFlaggedQueue() {
           <span class="admin-flag-row__answer">A: ${escapeText(answer)}</span>
           <span class="admin-flag-row__count">${info.count} flag${info.count > 1 ? 's' : ''}</span>
           <span class="admin-flag-row__reasons">${escapeText(reasons)}</span>
+          ${past ? `<span class="admin-flag-row__past">${escapeText(past.resolution)} ${new Date(past.resolved_at).toLocaleDateString()}</span>` : ''}
         </div>
         ${(info.notes || []).map(n => `<div class="admin-flag-row__note">“${escapeText(n)}”</div>`).join('')}
         <div class="admin-flag-row__actions">
+          <button class="btn btn-secondary" data-fixed="${qId}">Fixed</button>
           <button class="btn btn-secondary" data-dismiss="${qId}">Unflag</button>
           <button class="btn btn-secondary btn-danger-text" data-remove="${qId}">Remove Q</button>
         </div>
@@ -966,16 +971,23 @@ async function loadFlaggedQueue() {
     `;
   }).join('');
 
+  // The row leaves the screen only once its flags really are archived. It used
+  // to go whatever the database answered, so a refusal looked like success.
+  const archiveRow = async (btn, qId, resolution) => {
+    btn.disabled = true;
+    const { ok, unavailable } = await archiveQuestionFlags(qId, resolution);
+    if (ok) { btn.closest('.admin-flag-row').remove(); return; }
+    btn.textContent = unavailable ? 'Run SQL 083' : 'Failed';
+  };
+
   // Wire actions
   container.onclick = async (e) => {
+    const fixedBtn = e.target.closest('[data-fixed]');
     const dismissBtn = e.target.closest('[data-dismiss]');
     const removeBtn = e.target.closest('[data-remove]');
 
-    if (dismissBtn) {
-      const qId = dismissBtn.dataset.dismiss;
-      await supabase.from('question_feedback').delete().eq('question_id', qId).eq('feedback_type', 'flag');
-      dismissBtn.closest('.admin-flag-row').remove();
-    }
+    if (fixedBtn) await archiveRow(fixedBtn, fixedBtn.dataset.fixed, 'fixed');
+    if (dismissBtn) await archiveRow(dismissBtn, dismissBtn.dataset.dismiss, 'unflagged');
     if (removeBtn) {
       const qId = removeBtn.dataset.remove;
       // Previously this ignored the result entirely and removed the row from
@@ -990,8 +1002,7 @@ async function loadFlaggedQueue() {
         logger.error('Admin', 'question remove affected zero rows', { id: qId, error });
         return;
       }
-      await supabase.from('question_feedback').delete().eq('question_id', qId).eq('feedback_type', 'flag');
-      removeBtn.closest('.admin-flag-row').remove();
+      await archiveRow(removeBtn, qId, 'removed');
     }
   };
 }

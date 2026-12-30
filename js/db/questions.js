@@ -815,7 +815,7 @@ export async function upsertQuestionFeedback({ questionId, roomId, playerName, f
   // nobody having rated anything: both look exactly like silence. Now a player
   // whose rating does not save is told, and the next playtest produces evidence
   // instead of another shrug.
-  const result = await supabase
+  const write = (reason, note) => supabase
     .from('question_feedback')
     .upsert({
       question_id: questionId,
@@ -823,16 +823,64 @@ export async function upsertQuestionFeedback({ questionId, roomId, playerName, f
       room_id: roomId,
       player_name: playerName,
       feedback_type: feedbackType,
-      flag_reason: flagReason || null,
+      flag_reason: reason || null,
       // Only ever sent for the "Other" reason. Trimmed and capped client-side
       // as well as by the CHECK in migration 039, because a value the database
       // rejects arrives as a failed flag rather than a flag without a note.
-      flag_note: flagNote ? String(flagNote).trim().slice(0, 280) : null
+      flag_note: note ? String(note).trim().slice(0, 280) : null
     }, { onConflict: 'question_id,voter_id' })
     .select();
 
+  let result = await write(flagReason, flagNote);
+  // Migration 083 widens the list of reasons the database accepts. Until it is
+  // run a new reason is refused (23514), so file it as "Other" with the reason
+  // as its note: the report still arrives, and still says what it says.
+  if (result.error?.code === '23514' && flagReason && flagReason !== 'other') {
+    result = await write('other', flagNote || flagReason.replace(/_/g, ' '));
+  }
+
   const ok = writeSucceeded('Save feedback', result, "Couldn't save your rating");
   return { error: ok ? null : (result.error || { message: 'feedback write affected zero rows' }) };
+}
+
+/**
+ * Archive every live flag on a question (migration 083). `resolution` is
+ * 'fixed', 'removed' or 'unflagged'.
+ *
+ * NO FALLBACK TO DELETING. That is what this replaced, and before the SQL is
+ * run it would destroy exactly the record it exists to keep.
+ */
+export async function archiveQuestionFlags(questionId, resolution) {
+  const { data, error } = await supabase.rpc('op_admin_archive_flags', {
+    p_question_id: questionId, p_resolution: resolution
+  });
+  if (error) {
+    const unavailable = error.code === 'PGRST202' || /could not find the function/i.test(error.message || '');
+    if (!unavailable) logger.error('Supabase', 'op_admin_archive_flags failed', error);
+    return { ok: false, refused: false, unavailable };
+  }
+  // null is "you are not an admin"; 0 is "none left to archive", which is fine.
+  return { ok: data !== null, refused: data === null, unavailable: false };
+}
+
+/**
+ * How often each question has been flagged and dealt with before. An empty
+ * object when the archive cannot be read: this only ever adds a line.
+ */
+export async function fetchFlagArchive(questionIds) {
+  if (!questionIds?.length) return {};
+  const { data, error } = await supabase
+    .from('flag_archive')
+    .select('question_id, resolution, resolved_at')
+    .in('question_id', questionIds)
+    .order('resolved_at', { ascending: false });
+  if (error) {
+    logger.warn('Supabase', 'fetchFlagArchive: archive not readable', error);
+    return {};
+  }
+  const byQuestion = {};
+  for (const row of (data || [])) (byQuestion[row.question_id] ||= []).push(row);
+  return byQuestion;
 }
 
 export async function deleteQuestionFeedbackByVoter({ questionId, voterId }) {

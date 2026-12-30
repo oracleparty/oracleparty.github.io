@@ -77,6 +77,7 @@ them. Supabase cannot wake itself, so a phone always initiates.
 | host verdicts | `op_set_judgement`, `op_disqualify_round`, `op_undisqualify_round` |
 | seats, roles, removal, bans | `op_leave_room`, `op_remove_player`, `op_kick_player`, `op_set_host_role`, `op_is_banned` |
 | rooms | `op_sweep_rooms`, `op_reset_answers`, `op_admin_end_room` |
+| flags resolved by an admin | `op_admin_archive_flags` |
 | history, ratings, claps, bots | `record_round_history`, `op_rate_host`, `op_clap_answer`, `op_bot_answer` |
 
 - **Every guest has an invisible account** (Supabase anonymous sign-in).
@@ -124,8 +125,10 @@ podium (tap to continue) → results.
   (pasted rows, CI probe, or the owner's word); see `docs/HISTORY.md` before
   relying on a specific one.
 - **082 (Draft and Random) is applied (2026-11-16):** the owner ran the paste
-  and reported all six verification rows `ok` (reported, not pasted). No SQL
-  is pending.
+  and reported all six verification rows `ok` (reported, not pasted).
+- **083 (flag archive, two flag reasons) is written and NOT handed over.** It
+  reads `created_at` and `updated_at` on `question_feedback`, which nothing has
+  confirmed live; check the bank export first.
 - **`scripts/probe-db.mjs` runs in CI** (`db-probe.yml`) and is the only
   automated view of the live database. It exits 1 when something the app
   needs is missing. It runs as `anon`; row counts are what a visitor can see.
@@ -319,8 +322,9 @@ node tests/harness/scenario-<name>.mjs      # robot playtests (list: tests/harne
   included. Look for: wrong or outdated, British-only, too obscure, and
   balance inside a subject (sports reads as all soccer). **Too easy is not a
   fault by itself**; the bank wants a mix.
-- **A fixed question's flags are archived, not deleted** (owner, 2026-12-30).
-  NOT built: the admin page's Unflag and Remove Q still delete them.
+- **A resolved flag is archived, not deleted** (owner, 2026-12-30): Fixed,
+  Unflag and Remove Q move it to `flag_archive` with the question as it read
+  and no name attached. Built on the work branch; needs migration 083.
 - **Closest answer wins** (owner, 2026-12-30): in a group, for questions whose
   exact number or date is insanely hard. Ordinary dates and numbers keep the
   content rules. NOT designed: how it scores, and what a solo game against the
@@ -388,8 +392,8 @@ lists are in `docs/HISTORY.md`.
   `scripts/export-bank.mjs` + `bank-export.yml` export the bank, flags and
   what players typed. Then: flags with the typed answers beside them, the
   whole bank, balance per subject, and tagging closest-answer candidates.
-  With it: flag archiving, and two new flag reasons (Too obscure, Outdated) if
-  the menu still looks clean with seven.
+  With it, built and NOT deployed: flag archiving and two new flag reasons
+  (Too obscure, Outdated).
 - **Difficulty mix:** the owner remembers agreeing a ratio of easy / medium /
   hard. It is in no note, code or commit (all 1,058 searched 2026-12-30), and
   regular rounds ignore difficulty today. Get the numbers from the owner.

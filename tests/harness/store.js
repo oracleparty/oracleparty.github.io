@@ -853,6 +853,17 @@ export class FakeStore {
       if (action === 'upsert') {
         const incoming = Array.isArray(payload) ? payload : [payload];
         const keys = (modifiers.onConflict || 'id').split(',').map(s => s.trim());
+        // CHECK constraints guard an upsert as well, whichever arm it takes.
+        // Tested on the incoming row, which is what Postgres judges first.
+        for (const item of incoming) {
+          const failed = (this._checks.get(table) || []).find(c => !c.predicate(item));
+          if (failed) {
+            return { data: null, error: {
+              code: '23514',
+              message: `new row for relation "${table}" violates check constraint "${failed.name}"`,
+            } };
+          }
+        }
         const result = [];
         for (const item of incoming) {
           const existing = rows.find(r => keys.every(k => String(r[k]) === String(item[k])));
@@ -1646,6 +1657,30 @@ export class FakeStore {
         String(p.user_id) === String(me) && p.is_admin);
       if (!admin) return false;
       return this._deleteRoomCascade(args?.p_room_id);
+    }
+
+    // ---- migration 083: an admin archives a question's flags ---------------
+    if (name === 'op_admin_archive_flags') {
+      const me = args?.__callerUserId || null;
+      const admin = me && this.table('profiles').some(p =>
+        String(p.user_id) === String(me) && p.is_admin);
+      if (!admin) return null;
+      const feedback = this.table('question_feedback');
+      const gone = feedback.filter(r =>
+        String(r.question_id) === String(args?.p_question_id) && r.feedback_type === 'flag');
+      const q = this.table('questions').find(r => String(r.id) === String(args?.p_question_id));
+      for (const r of gone) {
+        feedback.splice(feedback.indexOf(r), 1);
+        this.table('flag_archive').push({
+          id: this.table('flag_archive').length + 1,
+          question_id: r.question_id, question_text: q?.question ?? null,
+          correct_answer: q?.correct_answer ?? null,
+          flag_reason: r.flag_reason ?? null, flag_note: r.flag_note ?? null,
+          flagged_at: r.updated_at ?? r.created_at ?? null,
+          resolution: args?.p_resolution, resolved_at: new Date().toISOString(),
+        });
+      }
+      return gone.length;
     }
 
     // ---- migration 047: the server owns the clock --------------------------

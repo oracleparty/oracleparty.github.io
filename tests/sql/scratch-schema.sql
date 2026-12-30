@@ -32,6 +32,23 @@ CREATE TABLE IF NOT EXISTS questions (
   fun_fact text
 );
 
+-- question_feedback, as 020 + 026 + 039 leave it. The CHECK on flag_reason is
+-- declared inline there, so its live name is whatever Postgres chose; 083 has to
+-- find it by what it says.
+CREATE TABLE IF NOT EXISTS question_feedback (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  question_id uuid NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+  voter_id text NOT NULL,
+  room_id text NOT NULL DEFAULT '',
+  player_name text NOT NULL DEFAULT '',
+  feedback_type text NOT NULL CHECK (feedback_type IN ('thumbs_up', 'thumbs_down', 'flag')),
+  flag_reason text CHECK (flag_reason IN ('wrong_answer', 'ambiguous', 'offensive', 'alternate_answer', 'other') OR flag_reason IS NULL),
+  flag_note text CHECK (flag_note IS NULL OR length(flag_note) <= 280),
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now(),
+  UNIQUE (question_id, voter_id)
+);
+
 -- question_history is the table EVERY number in the app derives from: accuracy,
 -- proficiency, tiers, titles and the leaderboard. Migration 053 reads it, so it
 -- has to exist here. Same caveat as everything else in this file — the column

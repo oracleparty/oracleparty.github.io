@@ -5,7 +5,7 @@
 
 import { $, transitionScreens, escapeHtml, renderAvatar, showToast, navigateWithFade, navigateWithFadeReplace } from '../utils.js';
 import { logger, recordFault } from '../logger.js';
-import { SCORE_ANIMATE_MS, SCORE_REORDER_DELAY_MS, SCORE_PRE_ANIMATE_DELAY_MS, AUTO_PROCEED_TICK_MS, FINAL_WAGER_TIMER_SECONDS, FINAL_QUESTION_SWAP_TIMEOUT_MS } from '../constants.js';
+import { SCORE_ANIMATE_MS, SCORE_REORDER_DELAY_MS, SCORE_PRE_ANIMATE_DELAY_MS, AUTO_PROCEED_TICK_MS, FINAL_WAGER_TIMER_SECONDS, FINAL_QUESTION_SWAP_TIMEOUT_MS, FLAG_LABELS } from '../constants.js';
 import {
   supabase,
   updateGameState,
@@ -2015,7 +2015,6 @@ function renderReviewList(allAnswers) {
   const list = $('#review-list');
   const totalQ = Math.min(state.questions.length, state.totalQuestions + 1);
   const stillHere = new Set(state.players.map(p => String(p.id)));
-  const flagReasonLabels = { wrong_answer: 'wrong answer', ambiguous: 'ambiguous', offensive: 'offensive', alternate_answer: 'another valid answer', other: 'other' };
   list.innerHTML = '';
 
   for (let i = 0; i < totalQ; i++) {
@@ -2046,7 +2045,7 @@ function renderReviewList(allAnswers) {
     }).join('') + '</div>';
 
     const flagReasonHtml = (existingType === 'flag' && fb.reason)
-      ? `<span class="review-item__flag-reason">Flagged: ${flagReasonLabels[fb.reason] || fb.reason}</span>`
+      ? `<span class="review-item__flag-reason">Flagged: ${FLAG_LABELS[fb.reason] || fb.reason}</span>`
       : '';
 
     const item = document.createElement('div');

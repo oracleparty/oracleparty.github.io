@@ -11,7 +11,7 @@ import { state, canControlGame, canJudge, currentGameAnswers, isPlayerAway, getC
          judgementBusy, beginJudgement, endJudgement, sentThisRound, trackOwnAdvance } from './state.js';
 import { $, transitionScreens, escapeHtml, renderAvatar, showToast } from '../utils.js';
 import { logger, recordFault } from '../logger.js';
-import { REVEAL_ANSWER_DELAY_MS, RESULTS_ACTION_DELAY_MS, CLOCK_STAMP_TIMEOUT_MS, CLAP_POLL_MS } from '../constants.js';
+import { REVEAL_ANSWER_DELAY_MS, RESULTS_ACTION_DELAY_MS, CLOCK_STAMP_TIMEOUT_MS, CLAP_POLL_MS, FLAG_LABELS } from '../constants.js';
 import { fetchAnswersForQuestion, updateAnswerJudgment, setJudgementOnServer,
          disqualifyRoundOnServer, undisqualifyRoundOnServer, updateGameState, setPhaseOnServer,
          upsertQuestionHistory, recordRoundHistory, amendQuestionHistory, revokeQuestionHistory,
@@ -1645,9 +1645,8 @@ function showFeedbackUI() {
     });
     // If previously flagged with a specific reason, show confirmation text
     if (fbType === 'flag' && fb.reason) {
-      const labels = { wrong_answer: 'wrong answer', ambiguous: 'ambiguous', offensive: 'offensive', alternate_answer: 'another valid answer', other: 'other' };
       const confirmEl = document.getElementById('feedback-flag-confirm');
-      confirmEl.textContent = `Flagged as ${labels[fb.reason] || fb.reason} \u2713`;
+      confirmEl.textContent = `Flagged as ${FLAG_LABELS[fb.reason] || fb.reason} \u2713`;
       confirmEl.classList.add('show');
     }
   }
@@ -1969,9 +1968,8 @@ export function initFeedbackListeners() {
       flagMenu.style.display = 'none';
 
       // Show confirmation
-      const labels = { wrong_answer: 'wrong answer', ambiguous: 'ambiguous', offensive: 'offensive', alternate_answer: 'another valid answer', other: 'other' };
       const confirmEl = document.getElementById('feedback-flag-confirm');
-      confirmEl.textContent = `Flagged as ${labels[reason] || reason} \u2713`;
+      confirmEl.textContent = `Flagged as ${FLAG_LABELS[reason] || reason} \u2713`;
       confirmEl.classList.remove('show');
       void confirmEl.offsetHeight;
       confirmEl.classList.add('show');

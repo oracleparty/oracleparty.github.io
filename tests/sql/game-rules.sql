@@ -2824,4 +2824,107 @@ BEGIN
 END $$;
 
 
+-- ============================================
+-- 083: a resolved flag is archived, not deleted
+-- ============================================
+
+DO $$
+DECLARE
+  adminU uuid := gen_random_uuid();
+  plainU uuid := gen_random_uuid();
+  qid uuid; other uuid;
+  n int; verdict text;
+BEGIN
+  INSERT INTO auth.users VALUES (adminU), (plainU);
+  INSERT INTO profiles (user_id, display_name, is_admin) VALUES
+    (adminU, 't83 admin', true), (plainU, 't83 player', false);
+  INSERT INTO questions (question, correct_answer, acceptable_answers)
+    VALUES ('t83 old wording', 'Old', ARRAY['Olde']) RETURNING id INTO qid;
+  INSERT INTO questions (question, correct_answer) VALUES ('t83 untouched', 'X') RETURNING id INTO other;
+  INSERT INTO question_feedback (question_id, voter_id, player_name, feedback_type, flag_reason, flag_note) VALUES
+    (qid,   'device:a', 'Ann', 'flag', 'too_obscure', NULL),
+    (qid,   'device:b', 'Bea', 'flag', 'other', 'nobody knows this'),
+    (qid,   'device:c', 'Cat', 'thumbs_up', NULL, NULL),
+    (other, 'device:a', 'Ann', 'flag', 'outdated', NULL);
+  INSERT INTO result (check_name, got, want) VALUES
+    ('083: a player can flag as too obscure or outdated',
+     (SELECT count(*)::text FROM question_feedback WHERE flag_reason IN ('too_obscure', 'outdated')), '2');
+
+  BEGIN
+    UPDATE question_feedback SET flag_reason = 'nonsense' WHERE question_id = other;
+    verdict := 'stored';
+  EXCEPTION WHEN check_violation THEN verdict := 'refused';
+  END;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('083: a reason nobody defined is still refused', verdict, 'refused');
+
+  -- Signed in and not an admin: refused, and the flags are still there.
+  PERFORM set_config('request.jwt.claim.sub', plainU::text, true);
+  SET LOCAL ROLE authenticated;
+  n := op_admin_archive_flags(qid, 'fixed');
+  RESET ROLE;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('083: a player who is not an admin is refused', COALESCE(n::text, 'refused'), 'refused'),
+    ('083: and the refusal leaves the flags alone',
+     (SELECT count(*)::text FROM question_feedback WHERE question_id = qid AND feedback_type = 'flag'), '2');
+
+  PERFORM set_config('request.jwt.claim.sub', adminU::text, true);
+  SET LOCAL ROLE authenticated;
+  n := op_admin_archive_flags(qid, 'fixed');
+  RESET ROLE;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('083: an admin archives both flags', n::text, '2'),
+    ('083: they leave the live queue',
+     (SELECT count(*)::text FROM question_feedback WHERE question_id = qid AND feedback_type = 'flag'), '0'),
+    ('083: a thumbs-up on the same question is untouched',
+     (SELECT count(*)::text FROM question_feedback WHERE question_id = qid AND feedback_type = 'thumbs_up'), '1'),
+    ('083: another question''s flag is untouched',
+     (SELECT count(*)::text FROM question_feedback WHERE question_id = other AND feedback_type = 'flag'), '1'),
+    ('083: the archive keeps the reason, the note and the wording',
+     (SELECT string_agg(flag_reason || '/' || COALESCE(flag_note, '-') || '/' || question_text || '/' || correct_answer || '/' || acceptable_answers, ' ; ' ORDER BY flag_reason DESC)
+        FROM flag_archive WHERE question_id = qid),
+     'too_obscure/-/t83 old wording/Old/{Olde} ; other/nobody knows this/t83 old wording/Old/{Olde}'),
+    ('083: and how and when it was resolved',
+     (SELECT string_agg(DISTINCT resolution || '/' || (resolved_at IS NOT NULL AND flagged_at IS NOT NULL)::text, ',')
+        FROM flag_archive WHERE question_id = qid), 'fixed/true'),
+    ('083: the archive never says who flagged it',
+     (SELECT count(*)::text FROM information_schema.columns
+       WHERE table_name = 'flag_archive' AND column_name IN ('voter_id', 'player_name', 'room_id')), '0');
+
+  -- The same person flags it again after the fix: a new live flag, and the old
+  -- one still on record. One row per person per question is why the archive is
+  -- its own table.
+  INSERT INTO question_feedback (question_id, voter_id, player_name, feedback_type, flag_reason)
+    VALUES (qid, 'device:a', 'Ann', 'flag', 'wrong_answer');
+  INSERT INTO result (check_name, got, want) VALUES
+    ('083: flagging again after a fix is a new live flag',
+     (SELECT count(*)::text FROM question_feedback WHERE question_id = qid AND feedback_type = 'flag'), '1'),
+    ('083: and the old flags are still on record',
+     (SELECT count(*)::text FROM flag_archive WHERE question_id = qid), '2');
+
+  -- Deleting the question must not take its record along.
+  DELETE FROM questions WHERE id = qid;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('083: the record outlives the question',
+     (SELECT count(*)::text FROM flag_archive WHERE question_id = qid), '2');
+
+  -- Who can read it: admins only.
+  SET LOCAL ROLE authenticated;
+  SELECT count(*) INTO n FROM flag_archive WHERE question_id = qid;
+  RESET ROLE;
+  INSERT INTO result (check_name, got, want) VALUES ('083: an admin can read the archive', n::text, '2');
+  PERFORM set_config('request.jwt.claim.sub', plainU::text, true);
+  SET LOCAL ROLE authenticated;
+  SELECT count(*) INTO n FROM flag_archive WHERE question_id = qid;
+  RESET ROLE;
+  INSERT INTO result (check_name, got, want) VALUES
+    ('083: a player cannot', n::text, '0'),
+    ('083: and nobody may write to it directly',
+     (has_table_privilege('authenticated', 'flag_archive', 'INSERT')
+      OR has_table_privilege('anon', 'flag_archive', 'INSERT')
+      OR has_table_privilege('authenticated', 'flag_archive', 'DELETE'))::text, 'false');
+  PERFORM set_config('request.jwt.claim.sub', '', true);
+END $$;
+
+
 SELECT check_name, got, want FROM result ORDER BY ord;

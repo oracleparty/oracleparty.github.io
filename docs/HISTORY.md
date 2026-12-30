@@ -23,6 +23,20 @@
 > `CLAUDE.md` now ("definitely for some that the exact number or date is
 > insanely difficult ... in a group"); the ratio still needs its numbers.
 >
+> **Resolved flags are archived (migration 083, written, NOT run).** Unflag and
+> Remove Q deleted them, and Unflag dropped the row from the screen whatever the
+> database answered. `flag_archive` is its own table because
+> `question_feedback` keeps one row per person per question, so a second flag
+> would have overwritten the first. It stores no name. Before the SQL is run
+> the button reads "Run SQL 083" and nothing is deleted, and a "Too obscure" or
+> "Outdated" flag the CHECK refuses is filed as Other with the reason as its
+> note. 17 SQL rules; three breaks of the migration and two of the app each
+> fail by name. The flag words were written out three times and are one list
+> now (`FLAG_LABELS`), compared with the menu and the CHECK by a test.
+>
+> **The fake store skipped CHECK constraints on an upsert**, so a refused rating
+> looked saved. Fixed.
+>
 > **A cloud checkout is SHALLOW (50 commits).** The first history search ran on
 > those 50 and reported nothing, and the work branch looked unrelated to the
 > live one. `git fetch --unshallow` before searching history or concluding that

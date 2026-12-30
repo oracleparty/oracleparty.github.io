@@ -395,6 +395,30 @@ try {
       if (fb.length !== 1) problems.push(`flagging after voting left ${fb.length} rows for one person`);
     }
 
+    // --- 3b. a new reason, against a database without migration 083 ---
+    // The CHECK refuses it, and the report must still arrive saying what it is.
+    table.store.addCheck('question_feedback',
+      r => !['too_obscure', 'outdated'].includes(r.flag_reason), 'flag_reason_check');
+    await host.page.locator('.feedback-btn[data-type="flag"]').first().click().catch(() => {});
+    await host.page.waitForTimeout(600);
+    await host.page.locator('[data-reason="too_obscure"]').first().click().catch(() => {});
+    await host.page.waitForTimeout(1500);
+    let stored = table.store.table('question_feedback').find(f => f.feedback_type === 'flag');
+    note(`"Too obscure" without 083: ${stored?.flag_reason} / ${stored?.flag_note}`);
+    if (stored?.flag_reason !== 'other' || stored?.flag_note !== 'too obscure') {
+      problems.push(`a "Too obscure" flag the database refuses was lost: stored ${stored?.flag_reason} / ${stored?.flag_note}`);
+    }
+    table.store.clearChecks('question_feedback');
+    await host.page.locator('.feedback-btn[data-type="flag"]').first().click().catch(() => {});
+    await host.page.waitForTimeout(600);
+    await host.page.locator('[data-reason="outdated"]').first().click().catch(() => {});
+    await host.page.waitForTimeout(1500);
+    stored = table.store.table('question_feedback').find(f => f.feedback_type === 'flag');
+    note(`"Outdated" with 083: ${stored?.flag_reason} / ${stored?.flag_note}`);
+    if (stored?.flag_reason !== 'outdated' || stored?.flag_note) {
+      problems.push(`an "Outdated" flag stored ${stored?.flag_reason} / ${stored?.flag_note}`);
+    }
+
     // --- 4. a second player rates the same question independently ---
     const bobThumbs = bob.page.locator('.feedback-btn[data-type="thumbs_up"]').first();
     if (await bobThumbs.isVisible().catch(() => false)) {
