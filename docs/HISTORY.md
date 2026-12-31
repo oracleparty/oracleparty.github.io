@@ -1,5 +1,42 @@
 > **ARCHIVE.** This is the full handover file as it stood on 2026-11-15, moved here unchanged when `CLAUDE.md` was rewritten as a short guide. It is the record of every fault, measurement and owner decision. Search it by keyword before re-investigating anything. Code comments that cite "CLAUDE.md #N" mean the numbered facts under "Critical Architectural Facts" below.
 
+> ## 2026-12-31 — the whole bank read; 594 proposals wait for the owner
+>
+> **All 4,709 questions the game can serve were READ one by one**, from the CI
+> export. Nothing is written yet. The proposals sit on a private Claude page
+> called "Question bank audit" (answers are saved there, one document per tab
+> under `answers/`): 103 wrong, outdated or badly worded, 154 where a right
+> answer is refused, 29 repeats, 168 British-only, 119 too obscure, 21 with the
+> wrong difficulty.
+>
+> **How each was established.** The 154 refusals were MEASURED with the real
+> `fuzzyMatch`. About 20 of the facts were looked up; the rest are from
+> knowledge and are marked only by having no source link. Two of the findings
+> did not survive the lookup and were dropped or softened (12 pints of blood is
+> a normal figure for a man; the Braves are the usual answer for oldest team).
+>
+> **What the judging refuses, MEASURED:**
+>
+> | Typed | Stored | Questions |
+> |---|---|---|
+> | six | 6 | 67 |
+> | 4 | Four | 20 |
+> | 84 | 84 Earth years | 33 |
+> | Jupiter and Mars | Mars and Jupiter | 59 |
+>
+> A fix is one rule in `fuzzyMatch` and the same rule in `op_answer_matches`.
+>
+> **"(closest answer wins)" is printed on 22 questions and the game has never
+> done it.** READ: nothing in `js/`, `migrations/` or `scripts/` looks for it.
+> A player who typed 78 for Halley's 76 was marked wrong.
+>
+> **Balance, COUNTED:** Sports is 250 questions. Soccer is 47 of them, so 19%
+> of the subject, but 44% of the 106 team-sport ones. Difficulty is 16% easy,
+> 60% medium, 23% hard.
+>
+> **The export cannot see flags** (`question_feedback` returns 0 rows to
+> `anon`), so the owner has to read them out with SQL.
+
 > ## 2026-12-30 — the question bank audit begins; two remembered decisions were never written down
 >
 > **The owner asked for a full audit** of a bank built from a mostly British

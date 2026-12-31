@@ -390,8 +390,10 @@ lists are in `docs/HISTORY.md`.
 - **A real logo** (uploading one triggers Google's brand review; do it once).
 - **Question bank audit** (started 2026-12-30, agreed as the first job):
   `scripts/export-bank.mjs` + `bank-export.yml` export the bank, flags and
-  what players typed. Then: flags with the typed answers beside them, the
-  whole bank, balance per subject, and tagging closest-answer candidates.
+  what players typed (not flags: `anon` cannot read them). The whole bank is
+  read; 594 proposals wait for the owner's yes or no on a private Claude page,
+  "Question bank audit". Left: flags beside the typed answers, applying what
+  is approved, closest-answer candidates. Numbers are in `docs/HISTORY.md`.
   With it, built and NOT deployed: flag archiving and two new flag reasons
   (Too obscure, Outdated).
 - **Difficulty mix:** the owner remembers agreeing a ratio of easy / medium /
